@@ -1,1 +1,3 @@
-# SManga APK Downloads\n\nDirect download: https://github.com/aws0aa0-lgtm/SManga/raw/apk/SManga-v1.0.34.apk
+# SManga APK Downloads
+
+Direct download (v1.0.35): https://raw.githubusercontent.com/aws0aa0-lgtm/SManga/apk/SManga-v1.0.35.apk
