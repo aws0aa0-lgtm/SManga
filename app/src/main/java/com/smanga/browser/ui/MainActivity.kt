@@ -28,6 +28,7 @@ import androidx.core.graphics.drawable.IconCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.launch
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import com.smanga.browser.R
@@ -54,7 +55,15 @@ class MainActivity : AppCompatActivity() {
     private val webViews = mutableMapOf<String, WebView>()
     private val bridges = mutableMapOf<String, WebPageTranslatorBridge>()
     private val pipeline = MangaPagePipeline()
+    private val nanoBanana = com.smanga.browser.translation.NanoBananaBridge()
+    private val nbOriginalBitmaps = mutableMapOf<String, Bitmap>()
     private var activeTabId: String = ""
+
+    private val pickReturnedSheetLauncher = registerForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.GetContent()
+    ) { uri: Uri? ->
+        if (uri != null) importNanoBananaReturnedSheet(uri)
+    }
 
     private var autoScrollHandler = Handler(Looper.getMainLooper())
     private var autoScrollRunning = false
@@ -716,8 +725,119 @@ class MainActivity : AppCompatActivity() {
                 binding.btnBannerToggleOrig.text = if (orig) "الترجمة" else "الأصل"
                 updateTranslateIconTint(tab)
             },
-            onOpenAiKeys = { AppDialogs.showAiKeysAndOcrDialog(this) {} }
+            onOpenAiKeys = { AppDialogs.showAiKeysAndOcrDialog(this) {} },
+            onExportNanoBanana = { exportNanoBananaFromCurrentTab() },
+            onImportNanoBanana = { pickReturnedSheetLauncher.launch("image/*") }
         )
+    }
+
+    private fun exportNanoBananaFromCurrentTab() {
+        val tab = currentTab() ?: return
+        val bridge = bridges[tab.id] ?: return
+        binding.translationStatusBanner.visibility = View.VISIBLE
+        binding.pbTranslating.visibility = View.VISIBLE
+        binding.tvTranslationStatus.text = "جاري اكتشاف الفقاعات وتجهيز شبكة Nano Banana..."
+
+        bridge.discoverComicImages { list, pageUrl, cookies, ua ->
+            if (list.isEmpty()) {
+                binding.pbTranslating.visibility = View.GONE
+                binding.tvTranslationStatus.text = "لم يتم العثور على صور فصول"
+                return@discoverComicImages
+            }
+            lifecycleScope.launch {
+                val pairs = mutableListOf<Pair<String, Bitmap>>()
+                val rectsMap = mutableMapOf<String, List<android.graphics.Rect>>()
+                nbOriginalBitmaps.clear()
+
+                // Download up to 4 nearest visible chapter images to gather up to 9 sharp bubbles
+                for (item in list.take(4)) {
+                    val bmp = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                        pipeline.downloadBitmapPublic(item.url, pageUrl, cookies, ua)
+                    } ?: continue
+                    val boxes = nanoBanana.detectBubbleBoxesOpenCv(bmp)
+                    if (boxes.isNotEmpty()) {
+                        nbOriginalBitmaps[item.url] = bmp
+                        pairs.add(item.url to bmp)
+                        rectsMap[item.url] = boxes
+                    }
+                    if (rectsMap.values.sumOf { it.size } >= 9) break
+                }
+
+                if (pairs.isEmpty()) {
+                    binding.pbTranslating.visibility = View.GONE
+                    binding.tvTranslationStatus.text = "لم يتم اكتشاف فقاعات قابلة للقص في الصور القريبة"
+                    return@launch
+                }
+
+                val exported = nanoBanana.exportContactSheetForGeminiApp(
+                    context = this@MainActivity,
+                    items = pairs,
+                    bubblesByKey = rectsMap,
+                    maxBubbles = 9
+                )
+                binding.pbTranslating.visibility = View.GONE
+                if (exported != null) {
+                    val (session, uri) = exported
+                    binding.tvTranslationStatus.text = "تم تجهيز ${session.slots.size} فقاعة وإرسالها لـ Gemini (Nano Banana)"
+                    nanoBanana.shareSheetToGeminiApp(this@MainActivity, uri, session.slots.size)
+                } else {
+                    binding.tvTranslationStatus.text = "تعذر حفظ شبكة الفقاعات"
+                }
+            }
+        }
+    }
+
+    private fun importNanoBananaReturnedSheet(uri: Uri) {
+        val tab = currentTab() ?: return
+        val bridge = bridges[tab.id] ?: return
+        val session = nanoBanana.loadLastSession(this)
+        if (session == null) {
+            Toast.makeText(this, "صدّر شبكة الفقاعات أولاً ثم استورد الصورة المترجمة", Toast.LENGTH_LONG).show()
+            return
+        }
+        binding.translationStatusBanner.visibility = View.VISIBLE
+        binding.pbTranslating.visibility = View.VISIBLE
+        binding.tvTranslationStatus.text = "جاري إعادة كل فقاعة مترجمة إلى مكانها بدقة..."
+
+        lifecycleScope.launch {
+            val returned = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                runCatching {
+                    contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) }
+                }.getOrNull()
+            }
+            if (returned == null) {
+                binding.pbTranslating.visibility = View.GONE
+                binding.tvTranslationStatus.text = "تعذر قراءة الصورة المختارة"
+                return@launch
+            }
+            // Reload missing originals if process restarted
+            if (nbOriginalBitmaps.isEmpty()) {
+                val pageUrl = webViews[tab.id]?.url ?: ""
+                val cookies = runCatching { CookieManager.getInstance().getCookie(pageUrl) }.getOrNull()
+                val ua = webViews[tab.id]?.settings?.userAgentString
+                session.slots.map { it.sourceKey }.distinct().forEach { url ->
+                    val bmp = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                        pipeline.downloadBitmapPublic(url, pageUrl, cookies, ua)
+                    }
+                    if (bmp != null) nbOriginalBitmaps[url] = bmp
+                }
+            }
+
+            val updated = nanoBanana.reapplyReturnedSheet(this@MainActivity, returned, session, nbOriginalBitmaps)
+            returned.recycle()
+
+            for ((origUrl, newBmp) in updated) {
+                val baos = ByteArrayOutputStream()
+                newBmp.compress(Bitmap.CompressFormat.JPEG, 96, baos)
+                val dataUrl = "data:image/jpeg;base64,${Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)}"
+                bridge.swapImageByOrigUrl(origUrl, dataUrl)
+            }
+            tab.isTranslated = true
+            tab.showOriginal = false
+            updateTranslateIconTint(tab)
+            binding.pbTranslating.visibility = View.GONE
+            binding.tvTranslationStatus.text = "تمت إعادة ${session.slots.size} فقاعة مترجمة من Nano Banana بنجاح!"
+        }
     }
 
     private fun runTranslationOnCurrentTab(settings: TranslationSettings, force: Boolean) {

@@ -141,6 +141,58 @@ class WebPageTranslatorBridge(
         }
     }
 
+    fun discoverComicImages(onFound: (List<CandidateImg>, String, String?, String?) -> Unit) {
+        val discoverJs = """
+            (function(){
+              const imgs = Array.from(document.querySelectorAll('img'));
+              const vh = window.innerHeight || 800;
+              const candidates = [];
+              imgs.forEach((img, idx) => {
+                if (!img.dataset.smangaId) {
+                  img.dataset.smangaId = 'sm_' + idx + '_' + Math.random().toString(36).slice(2,7);
+                }
+                const orig = img.dataset.smangaOrig || img.getAttribute('data-src') || img.getAttribute('data-original') || img.getAttribute('data-lazy-src') || img.currentSrc || img.src || '';
+                if (!orig || orig.startsWith('data:image/svg') || orig.startsWith('javascript:')) return;
+                const r = img.getBoundingClientRect();
+                const natW = img.naturalWidth || r.width || 0;
+                const natH = img.naturalHeight || r.height || 0;
+                if (natW < 240 && r.width < 220) return;
+                if (natH < 160 && r.height < 140) return;
+                if (!img.dataset.smangaOrig) img.dataset.smangaOrig = orig;
+                candidates.push({ id: img.dataset.smangaId, url: orig, dist: Math.abs(r.top - vh * 0.2) });
+              });
+              candidates.sort((a,b) => a.dist - b.dist);
+              return JSON.stringify(candidates);
+            })();
+        """.trimIndent()
+        webView.evaluateJavascript(discoverJs) { raw ->
+            val unquoted = runCatching { gson.fromJson(raw, String::class.java) }.getOrNull() ?: return@evaluateJavascript
+            val type = object : TypeToken<List<CandidateImg>>() {}.type
+            val list = runCatching { gson.fromJson<List<CandidateImg>>(unquoted, type) }.getOrDefault(emptyList())
+            val pageUrl = webView.url ?: ""
+            val cookies = runCatching { CookieManager.getInstance().getCookie(pageUrl) }.getOrNull()
+            onFound(list, pageUrl, cookies, webView.settings.userAgentString)
+        }
+    }
+
+    fun swapImageByOrigUrl(origUrl: String, dataUrl: String) {
+        val safeOrig = JSONObject.quote(origUrl)
+        val safeData = JSONObject.quote(dataUrl)
+        webView.evaluateJavascript(
+            """
+            (function(){
+              document.querySelectorAll('img[data-smanga-orig=' + $safeOrig + ']').forEach(img => {
+                img.dataset.smangaTranslated = $safeData;
+                img.src = $safeData;
+                img.removeAttribute('srcset');
+                img.style.filter = 'none';
+              });
+            })();
+            """.trimIndent(),
+            null
+        )
+    }
+
     fun toggleOriginal(showOriginal: Boolean) {
         val js = if (showOriginal) {
             """

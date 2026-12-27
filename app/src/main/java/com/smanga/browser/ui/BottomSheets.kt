@@ -229,7 +229,9 @@ object BottomSheets {
         isCurrentlyShowingOriginal: Boolean,
         onRetranslate: (TranslationSettings) -> Unit,
         onToggleOriginal: (Boolean) -> Unit,
-        onOpenAiKeys: () -> Unit
+        onOpenAiKeys: () -> Unit,
+        onExportNanoBanana: (() -> Unit)? = null,
+        onImportNanoBanana: (() -> Unit)? = null
     ) {
         val prefs = SMangaApp.instance.prefs
         val settings = prefs.getTranslationSettings()
@@ -468,6 +470,15 @@ object BottomSheets {
         b.switchBlurBefore.setOnCheckedChangeListener { _, v ->
             settings.blurBeforeTranslate = v
             prefs.saveTranslationSettings(settings)
+        }
+
+        b.btnNbExport.setOnClickListener {
+            dialog.dismiss()
+            onExportNanoBanana?.invoke()
+        }
+        b.btnNbImport.setOnClickListener {
+            dialog.dismiss()
+            onImportNanoBanana?.invoke()
         }
 
         b.btnRetranslate.setOnClickListener {

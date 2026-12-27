@@ -380,29 +380,43 @@ class TranslationEngine {
     }
 
     private fun callGeminiText(apiKey: String, model: String, prompt: String): String {
-        val url = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$apiKey"
+        val candidates = listOf(model, "gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash").distinct()
         val body = gson.toJson(
             mapOf(
                 "contents" to listOf(mapOf("parts" to listOf(mapOf("text" to prompt)))),
                 "generationConfig" to mapOf("temperature" to 0.25)
             )
         )
-        val req = Request.Builder().url(url).post(body.toRequestBody("application/json".toMediaType())).build()
-        httpClient.newCall(req).execute().use { resp ->
-            if (resp.code == 429 || resp.code == 403) throw HttpQuotaException(resp.code)
-            if (!resp.isSuccessful) throw IllegalStateException("Gemini HTTP ${resp.code}")
-            val root = gson.fromJson(resp.body?.string() ?: "", JsonObject::class.java)
-            return root.getAsJsonArray("candidates")
-                ?.get(0)?.asJsonObject
-                ?.getAsJsonObject("content")
-                ?.getAsJsonArray("parts")
-                ?.get(0)?.asJsonObject
-                ?.get("text")?.asString?.trim() ?: ""
+        var lastErr: Exception? = null
+        for (m in candidates) {
+            val url = "https://generativelanguage.googleapis.com/v1beta/models/$m:generateContent"
+            val req = Request.Builder()
+                .url(url)
+                .header("x-goog-api-key", apiKey)
+                .header("Content-Type", "application/json")
+                .post(body.toRequestBody("application/json".toMediaType()))
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (resp.code == 429 || resp.code == 403) throw HttpQuotaException(resp.code)
+                if (resp.code == 404) {
+                    lastErr = IllegalStateException("Model $m not found (404)")
+                    return@use
+                }
+                if (!resp.isSuccessful) throw IllegalStateException("Gemini HTTP ${resp.code}: ${resp.body?.string()?.take(180)}")
+                val root = gson.fromJson(resp.body?.string() ?: "", JsonObject::class.java)
+                return root.getAsJsonArray("candidates")
+                    ?.get(0)?.asJsonObject
+                    ?.getAsJsonObject("content")
+                    ?.getAsJsonArray("parts")
+                    ?.get(0)?.asJsonObject
+                    ?.get("text")?.asString?.trim() ?: ""
+            }
         }
+        throw lastErr ?: IllegalStateException("Gemini call failed")
     }
 
     private fun callGeminiVision(apiKey: String, model: String, prompt: String, base64Jpeg: String): String? {
-        val url = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$apiKey"
+        val candidates = listOf(model, "gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash").distinct()
         val body = gson.toJson(
             mapOf(
                 "contents" to listOf(
@@ -416,17 +430,36 @@ class TranslationEngine {
                 "generationConfig" to mapOf("temperature" to 0.1)
             )
         )
-        val req = Request.Builder().url(url).post(body.toRequestBody("application/json".toMediaType())).build()
-        httpClient.newCall(req).execute().use { resp ->
-            if (resp.code == 429 || resp.code == 403) throw HttpQuotaException(resp.code)
-            if (!resp.isSuccessful) throw IllegalStateException("Gemini Vision HTTP ${resp.code}")
-            val root = gson.fromJson(resp.body?.string() ?: "", JsonObject::class.java)
-            return root.getAsJsonArray("candidates")
-                ?.get(0)?.asJsonObject
-                ?.getAsJsonObject("content")
-                ?.getAsJsonArray("parts")
-                ?.get(0)?.asJsonObject
-                ?.get("text")?.asString?.trim()
+        for (m in candidates) {
+            val url = "https://generativelanguage.googleapis.com/v1beta/models/$m:generateContent"
+            val req = Request.Builder()
+                .url(url)
+                .header("x-goog-api-key", apiKey)
+                .header("Content-Type", "application/json")
+                .post(body.toRequestBody("application/json".toMediaType()))
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (resp.code == 429 || resp.code == 403) throw HttpQuotaException(resp.code)
+                if (resp.code == 404) return@use
+                if (!resp.isSuccessful) throw IllegalStateException("Gemini Vision HTTP ${resp.code}: ${resp.body?.string()?.take(180)}")
+                val root = gson.fromJson(resp.body?.string() ?: "", JsonObject::class.java)
+                return root.getAsJsonArray("candidates")
+                    ?.get(0)?.asJsonObject
+                    ?.getAsJsonObject("content")
+                    ?.getAsJsonArray("parts")
+                    ?.get(0)?.asJsonObject
+                    ?.get("text")?.asString?.trim()
+            }
+        }
+        return null
+    }
+
+    /** Quick 1-tap key verification supporting both AQ. Auth keys and AIza keys */
+    suspend fun testGeminiKey(apiKey: String, modelOverride: String = ""): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val m = modelOverride.ifBlank { AiProvider.GEMINI.defaultModel }
+            val reply = callGeminiText(apiKey.trim(), m, "Reply with exactly: OK")
+            "المفتاح يعمل بنجاح! ($reply)"
         }
     }
 

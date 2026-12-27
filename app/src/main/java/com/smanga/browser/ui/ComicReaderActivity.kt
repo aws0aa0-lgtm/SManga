@@ -37,9 +37,16 @@ class ComicReaderActivity : AppCompatActivity() {
 
     private lateinit var binding: ActivityComicReaderBinding
     private val pipeline = MangaPagePipeline()
+    private val nanoBanana = com.smanga.browser.translation.NanoBananaBridge()
     private val pages = mutableListOf<PageItem>()
     private lateinit var adapter: PageAdapter
     private var showOriginal = false
+
+    private val pickNbReturnedLauncher = registerForActivityResult(
+        ActivityResultContracts.GetContent()
+    ) { uri: Uri? ->
+        if (uri != null) importNbToReader(uri)
+    }
 
     private val pickImagesLauncher = registerForActivityResult(
         ActivityResultContracts.OpenMultipleDocuments()
@@ -105,8 +112,51 @@ class ComicReaderActivity : AppCompatActivity() {
                     showOriginal = orig
                     adapter.notifyDataSetChanged()
                 },
-                onOpenAiKeys = { AppDialogs.showAiKeysAndOcrDialog(this) {} }
+                onOpenAiKeys = { AppDialogs.showAiKeysAndOcrDialog(this) {} },
+                onExportNanoBanana = { exportNbFromReader() },
+                onImportNanoBanana = { pickNbReturnedLauncher.launch("image/*") }
             )
+        }
+    }
+
+    private fun exportNbFromReader() {
+        binding.tvReaderStatus.text = "جاري تجهيز شبكة فقاعات Nano Banana..."
+        lifecycleScope.launch {
+            val items = pages.take(6).mapIndexed { idx, p -> idx.toString() to p.original }
+            val exported = nanoBanana.exportContactSheetForGeminiApp(this@ComicReaderActivity, items, emptyMap(), maxBubbles = 9)
+            if (exported != null) {
+                val (session, uri) = exported
+                binding.tvReaderStatus.text = "تم تجهيز ${session.slots.size} فقاعة وإرسالها لـ Gemini"
+                nanoBanana.shareSheetToGeminiApp(this@ComicReaderActivity, uri, session.slots.size)
+            } else {
+                binding.tvReaderStatus.text = "لم يتم العثور على فقاعات في الصفحات المفتوحة"
+            }
+        }
+    }
+
+    private fun importNbToReader(uri: Uri) {
+        val session = nanoBanana.loadLastSession(this) ?: run {
+            Toast.makeText(this, "صدّر الشبكة أولاً", Toast.LENGTH_SHORT).show()
+            return
+        }
+        binding.tvReaderStatus.text = "جاري إعادة الفقاعات المترجمة إلى مكانها..."
+        lifecycleScope.launch {
+            val ret = withContext(Dispatchers.IO) {
+                runCatching { contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) } }.getOrNull()
+            } ?: return@launch
+            val origMap = pages.mapIndexed { idx, p -> idx.toString() to p.original }.toMap()
+            val updated = nanoBanana.reapplyReturnedSheet(this@ComicReaderActivity, ret, session, origMap)
+            ret.recycle()
+            updated.forEach { (k, bmp) ->
+                k.toIntOrNull()?.let { idx ->
+                    if (idx in pages.indices) {
+                        pages[idx].translated = bmp
+                        adapter.notifyItemChanged(idx)
+                    }
+                }
+            }
+            showOriginal = false
+            binding.tvReaderStatus.text = "تمت إعادة ${session.slots.size} فقاعة من Nano Banana!"
         }
     }
 

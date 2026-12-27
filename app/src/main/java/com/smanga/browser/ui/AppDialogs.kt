@@ -11,6 +11,7 @@ import com.smanga.browser.SMangaApp
 import com.smanga.browser.data.AppPreferences
 import com.smanga.browser.model.*
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 
 object AppDialogs {
@@ -64,7 +65,7 @@ object AppDialogs {
         root.addView(etCustomUrl)
 
         val divider = TextView(context).apply {
-            text = "\nمفاتيح الذكاء الاصطناعي (حتى 10 مفاتيح تتبدّل تلقائياً):"
+            text = "\nمفاتيح الذكاء الاصطناعي (يدعم صيغة AQ. الجديدة و AIza — حتى 10 مفاتيح):"
             setTextColor(ContextCompat.getColor(context, R.color.accent_blue))
             textSize = 13.5f
         }
@@ -93,7 +94,7 @@ object AppDialogs {
         root.addView(tvVision)
 
         val etVision = EditText(context).apply {
-            hint = "AIzaSy... (Cloud Vision API Key)"
+            hint = "AIzaSy... / AQ... (Cloud Vision API Key)"
             setText(settings.cloudVisionApiKey)
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
             textSize = 13f
@@ -126,6 +127,24 @@ object AppDialogs {
                 prefs.saveAiKeys(newKeys)
                 Toast.makeText(context, "تم حفظ ${newKeys.size} مفاتيح ذكاء اصطناعي", Toast.LENGTH_SHORT).show()
                 onSaved()
+            }
+            .setNeutralButton("اختبار المفتاح #1") { _, _ ->
+                val k = keyInputs[0].text.toString().trim()
+                if (k.isBlank()) {
+                    Toast.makeText(context, "أدخل المفتاح #1 أولاً", Toast.LENGTH_SHORT).show()
+                } else {
+                    Toast.makeText(context, "جاري اختبار المفتاح...", Toast.LENGTH_SHORT).show()
+                    val model = etModel.text.toString().trim()
+                    val engine = com.smanga.browser.translation.TranslationEngine()
+                    kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Main).launch {
+                        val res = engine.testGeminiKey(k, model)
+                        Toast.makeText(
+                            context,
+                            res.getOrElse { "فشل الاختبار: ${it.message}" },
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
             }
             .setNegativeButton("إلغاء", null)
             .show()

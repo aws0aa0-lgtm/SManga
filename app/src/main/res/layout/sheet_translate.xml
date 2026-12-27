@@ -696,6 +696,56 @@
                         android:layout_height="wrap_content" />
                 </LinearLayout>
             </LinearLayout>
+
+            <!-- Nano Banana Bridge (Free via Google AI Pro Gemini App!) -->
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="20dp"
+                android:text="جسر Nano Banana (مجاناً بحساب Pro)"
+                android:textColor="@color/accent_blue"
+                android:textSize="13.5sp"
+                android:textStyle="bold" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:background="@drawable/bg_sheet_card"
+                android:orientation="vertical"
+                android:padding="16dp">
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="يقص الفقاعات (بما فيها السوداء والمتدرجة) ويرقّمها (#1, #2...) في شبكة واحدة ويرسلها لتطبيق Gemini، ثم يعيد كل فقاعة مترجمة لمكانها بدقة!"
+                    android:textColor="@color/text_secondary"
+                    android:textSize="12sp" />
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnNbExport"
+                    style="@style/Widget.Material3.Button.OutlinedButton"
+                    android:layout_width="match_parent"
+                    android:layout_height="46dp"
+                    android:layout_marginTop="12dp"
+                    android:text="1. تصدير شبكة الفقاعات إلى Gemini"
+                    android:textColor="@color/accent_blue"
+                    android:textSize="13sp"
+                    app:cornerRadius="22dp"
+                    app:strokeColor="@color/accent_blue" />
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnNbImport"
+                    style="@style/Widget.Material3.Button.OutlinedButton"
+                    android:layout_width="match_parent"
+                    android:layout_height="46dp"
+                    android:layout_marginTop="8dp"
+                    android:text="2. استيراد الصورة المترجمة وإعادتها"
+                    android:textColor="@color/text_primary"
+                    android:textSize="13sp"
+                    app:cornerRadius="22dp"
+                    app:strokeColor="@color/sheet_handle" />
+            </LinearLayout>
         </LinearLayout>
     </ScrollView>
 

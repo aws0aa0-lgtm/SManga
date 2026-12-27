@@ -149,6 +149,13 @@ class MangaPagePipeline {
         PageTranslationResult(work, bubbles.size, solidCount, inpaintCount, gradTextCount, elapsed)
     }
 
+    fun downloadBitmapPublic(
+        url: String,
+        referer: String?,
+        cookies: String?,
+        userAgent: String?
+    ): Bitmap? = downloadBitmap(url, referer, cookies, userAgent)
+
     private fun downloadBitmap(
         url: String,
         referer: String?,

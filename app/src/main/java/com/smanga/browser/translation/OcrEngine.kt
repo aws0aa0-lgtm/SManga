@@ -363,6 +363,40 @@ class OcrEngine(private val translationEngine: TranslationEngine) {
         provider: AiProvider
     ): List<DetectedBubble> = withContext(Dispatchers.IO) {
         val targetLangName = TranslationEngine.langName(settings.targetLang)
+        // Step 1: Detect ALL bubble boxes locally with OpenCV (catches white, black, AND dark splatter bubbles!)
+        val bridge = NanoBananaBridge()
+        val cvBoxes = bridge.detectBubbleBoxesOpenCv(bitmap)
+        if (cvBoxes.isNotEmpty() && cvBoxes.size <= 18) {
+            val placeholders = cvBoxes.map { r ->
+                DetectedBubble(
+                    left = r.left,
+                    top = r.top,
+                    right = r.right,
+                    bottom = r.bottom,
+                    lines = listOf(LineBox(r.left, r.top, r.right, r.bottom, "")),
+                    originalText = "",
+                    scriptCode = settings.sourceLang
+                )
+            }
+            val sheet = bridge.buildInMemorySheet(bitmap, placeholders, maxCols = 3)
+            if (sheet != null) {
+                val sheetPrompt = """
+                    Each cell in this grid has a header label (#1, #2, #3...) and contains a single cropped manga/manhwa speech bubble at full resolution.
+                    Read the EXACT text inside EVERY numbered bubble (even italic, brush, horror, skewed, or dark-splatter bubbles) and translate it into natural, fluent, dramatic $targetLangName matching comic dialogue.
+                    If a cell contains NO readable dialogue text (only art/watermark/blank/sound effect), skip it or set "text":""!
+                    Return ONLY a valid JSON array (no markdown fences):
+                    [{"id":1,"text":"exact original text","translated":"accurate $targetLangName translation"}]
+                """.trimIndent()
+                val raw = translationEngine.callVisionWithKeyRotation(sheet, sheetPrompt, settings, aiKeys, provider)
+                sheet.recycle()
+                if (!raw.isNullOrBlank()) {
+                    val mapped = parseNumberedBubbleJson(raw, placeholders)
+                    if (mapped.isNotEmpty()) return@withContext mapped
+                }
+            }
+        }
+
+        // Fallback: Full-page Vision OCR returning bounding boxes directly
         val prompt = """
             You are an expert manga/manhwa OCR and translator.
             Detect ALL dialogue speech bubbles and narration boxes in this image (including italic, skewed, broken, or gradient bubbles).
@@ -390,6 +424,33 @@ class OcrEngine(private val translationEngine: TranslationEngine) {
                 val trans = obj.get("translated")?.asString?.trim() ?: ""
                 if (orig.isBlank()) return@mapNotNull null
                 DetectedBubble(left, top, right, bottom, listOf(LineBox(left, top, right, bottom, orig)), orig, trans, settings.sourceLang)
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun parseNumberedBubbleJson(raw: String, placeholders: List<DetectedBubble>): List<DetectedBubble> {
+        val cleaned = raw.replace("```json", "").replace("```", "").trim()
+        val s = cleaned.indexOf('['); val e = cleaned.lastIndexOf(']')
+        if (s == -1 || e <= s) return emptyList()
+        return runCatching {
+            val arr = gson.fromJson(cleaned.substring(s, e + 1), JsonArray::class.java)
+            arr.mapNotNull { el ->
+                val obj = el.asJsonObject
+                val id = obj.get("id")?.asInt ?: return@mapNotNull null
+                val orig = obj.get("text")?.asString?.trim() ?: return@mapNotNull null
+                val trans = obj.get("translated")?.asString?.trim() ?: ""
+                if (orig.isBlank() || id !in 1..placeholders.size) return@mapNotNull null
+                val p = placeholders[id - 1]
+                DetectedBubble(
+                    left = p.left,
+                    top = p.top,
+                    right = p.right,
+                    bottom = p.bottom,
+                    lines = listOf(LineBox(p.left, p.top, p.right, p.bottom, orig)),
+                    originalText = orig,
+                    translatedText = trans,
+                    scriptCode = p.scriptCode
+                )
             }
         }.getOrDefault(emptyList())
     }
