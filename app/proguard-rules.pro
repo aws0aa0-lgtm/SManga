@@ -1,0 +1,4 @@
+-keep class com.smanga.browser.model.** { *; }
+-keep class org.opencv.** { *; }
+-dontwarn org.opencv.**
+-keep class com.google.mlkit.** { *; }

@@ -1,0 +1,76 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">SManga</string>
+    <string name="search_hint">ابحث في Google أو اكتب عنوان URL</string>
+    <string name="ads_blocked_label">الإعلانات وأدوات التتبع\nالمحظورة</string>
+    <string name="data_saved_label">البيانات الموفرة (تقديرياً)</string>
+    <string name="time_saved_label">الوقت الموفر (تقديرياً)</string>
+    <string name="new_shortcut">اختصار جديد</string>
+    <string name="bookmarks">الإشارات المرجعية</string>
+    <string name="history">السجل</string>
+    <string name="downloads">التنزيلات</string>
+    <string name="incognito">تصفح متخفّ</string>
+    <string name="comic_reader">قارئ القصص المصورة</string>
+    <string name="comic_reader_sub">اقرأ قصصك المصورة وترجمها</string>
+    <string name="continue_tab">المتابعة باستخدام علامة التبويب هذه</string>
+    <string name="show_more">عرض المزيد</string>
+
+    <!-- Shields -->
+    <string name="shields_title">الدروع</string>
+    <string name="shields_total_blocked">إجمالي المحظور</string>
+    <string name="shields_time_saved">الوقت الموفّر</string>
+    <string name="shields_settings">إعدادات الدروع</string>
+
+    <!-- Translation Sheet -->
+    <string name="translate_title">ترجمة</string>
+    <string name="from_lang">من</string>
+    <string name="to_lang">إلى</string>
+    <string name="detect_language">اكتشاف اللغة</string>
+    <string name="arabic">العربية</string>
+    <string name="translate_using">الترجمة باستخدام</string>
+    <string name="mode_online">عبر الإنترنت</string>
+    <string name="mode_on_device">على الجهاز</string>
+    <string name="mode_ai_key">مفتاح الذكاء الاصطناعي</string>
+    <string name="change">تغيير</string>
+    <string name="images_section">الصور</string>
+    <string name="translate_images">ترجمة النص في الصور</string>
+    <string name="translate_images_sub">يحدّد نظام الكتابة من الصورة الأولى.</string>
+    <string name="image_reading">قراءة الصور</string>
+    <string name="quality_fast">الأسرع</string>
+    <string name="quality_balanced">متوازنة</string>
+    <string name="quality_high">الدقة القصوى</string>
+    <string name="font_label">خط الترجمة</string>
+    <string name="color_label">لون الترجمة</string>
+    <string name="size_label">حجم الترجمة</string>
+    <string name="size_sub">100% هو الحجم الذي تُضبط به كل ترجمة لتتسع في فقاعتها.</string>
+    <string name="casing_label">حالة الأحرف</string>
+    <string name="casing_sub">كما كُتبت في الصورة: الأحرف الكبيرة تبقى كبيرة.</string>
+    <string name="blur_before_translate">عرض الصور قبل ترجمتها</string>
+    <string name="blur_before_translate_sub">تظهر الصور مموّهة إلى أن تصبح ترجمتها جاهزة.</string>
+    <string name="retranslate">إعادة الترجمة</string>
+    <string name="show_original">عرض الأصل</string>
+    <string name="show_translated">عرض الترجمة</string>
+
+    <!-- What's New -->
+    <string name="whats_new">ما الجديد</string>
+    <string name="close">إغلاق</string>
+    <string name="view_all_changes">عرض كل التغييرات</string>
+
+    <!-- Menu -->
+    <string name="menu_desktop">سطح المكتب</string>
+    <string name="menu_mobile">مبسّط</string>
+    <string name="menu_reader">وضع القراءة</string>
+    <string name="menu_extensions">الإضافات</string>
+    <string name="menu_share">مشاركة</string>
+    <string name="menu_translate">ترجمة</string>
+    <string name="menu_find">بحث</string>
+    <string name="menu_block_element">حظر جزء</string>
+    <string name="menu_assistant">المساعد</string>
+    <string name="menu_save_offline">حفظ بلا إنترنت</string>
+    <string name="menu_new_tab">علامة تبويب جديدة</string>
+    <string name="menu_auto_scroll">تمرير تلقائي</string>
+    <string name="menu_videos">الفيديوهات</string>
+    <string name="menu_clear_data">حذف بيانات التصفح</string>
+    <string name="menu_settings">الإعدادات</string>
+    <string name="add_to_home">إضافة إلى الشاشة الرئيسية</string>
+</resources>

@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Brand & Home Purple Gradient (exact match to reference screenshots) -->
+    <color name="ntp_purple_top">#301C54</color>
+    <color name="ntp_purple_mid">#1F1336</color>
+    <color name="ntp_purple_bottom">#0F0A1B</color>
+    <color name="ntp_card_bg">#33FFFFFF</color>
+    <color name="ntp_card_solid">#32274A</color>
+    <color name="ntp_card_border">#22FFFFFF</color>
+    <color name="ntp_continue_card">#1B1B20</color>
+    <color name="ntp_shortcut_circle">#3E3852</color>
+
+    <!-- Bottom Sheets & Dark Surfaces -->
+    <color name="sheet_bg">#1E2023</color>
+    <color name="sheet_card_bg">#282B30</color>
+    <color name="sheet_card_alt">#31353B</color>
+    <color name="sheet_handle">#555960</color>
+    <color name="divider">#2E3136</color>
+
+    <!-- Browser Chrome -->
+    <color name="chrome_bar_bg">#121316</color>
+    <color name="omnibox_bg">#26282C</color>
+    <color name="incognito_bar_bg">#1C1824</color>
+    <color name="incognito_accent">#B89AFF</color>
+
+    <!-- Primary Accent (Soft Slate Ice Blue from screenshots) -->
+    <color name="accent_blue">#88ACC9</color>
+    <color name="accent_blue_dark">#5E82A1</color>
+    <color name="accent_on_pill">#111B24</color>
+    <color name="accent_chip_bg">#304354</color>
+
+    <!-- Text -->
+    <color name="text_primary">#F0F2F5</color>
+    <color name="text_secondary">#A3A8B0</color>
+    <color name="text_muted">#70757D</color>
+
+    <!-- Status -->
+    <color name="badge_red">#E55039</color>
+    <color name="shield_green">#4CD137</color>
+    <color name="warning_amber">#F5A623</color>
+    <color name="transparent">#00000000</color>
+</resources>
