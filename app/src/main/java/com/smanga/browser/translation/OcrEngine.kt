@@ -5,6 +5,7 @@ import android.graphics.Rect
 import android.util.Base64
 import android.util.Log
 import com.google.gson.Gson
+import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.Text
@@ -34,11 +35,13 @@ import kotlin.coroutines.resumeWithException
 import kotlin.math.*
 
 /**
- * Multi-tier REAL OCR Engine:
- *  - Tier 1: Google ML Kit v2 (Latin, Japanese, Korean, Chinese) — on-device, fast
- *  - Tier 2: OpenCV CLAHE + unsharp mask + overlapping vertical webtoon tiling (for italic/broken/low-contrast text)
- *  - Tier 3: Google Cloud Vision DOCUMENT_TEXT_DETECTION (exact same OCR engine behind Google Translate!)
- *  - Tier 4: Gemini Vision multimodal OCR (when AI keys are configured and quality = High)
+ * High-accuracy multi-tier OCR Engine:
+ *  - Tier 1: Google ML Kit v2 with smart 1.5x upscaling on narrow webtoon panels
+ *  - Tier 2: Pass 2 (CLAHE + unsharp mask) & Pass 3 (inverted) strictly fill EMPTY regions
+ *    — NEVER overwrite or corrupt clean Pass 1 lines!
+ *  - Tier 3: Google Cloud Vision DOCUMENT_TEXT_DETECTION (optional key, exact Google Translate engine!)
+ *  - Tier 4: AI Vision OCR (optional Gemini/OpenAI key)
+ *  - Smart comic text filter: removes credit/watermark gibberish & protects bubble boundaries.
  */
 class OcrEngine(private val translationEngine: TranslationEngine) {
 
@@ -65,10 +68,9 @@ class OcrEngine(private val translationEngine: TranslationEngine) {
         settings: TranslationSettings,
         aiKeys: List<AiKeyEntry>
     ): List<DetectedBubble> = withContext(Dispatchers.Default) {
-        val rawLines = mutableListOf<LineBox>()
         val targetScript = resolveScript(settings.sourceLang)
 
-        // Tier 3: Google Cloud Vision DOCUMENT_TEXT_DETECTION (if configured & High Quality)
+        // Tier 3: Google Cloud Vision DOCUMENT_TEXT_DETECTION
         if (settings.ocrQualityLevel == 2 &&
             settings.useCloudVisionForHighQuality &&
             settings.cloudVisionApiKey.isNotBlank()
@@ -79,11 +81,12 @@ class OcrEngine(private val translationEngine: TranslationEngine) {
                 Log.w("OcrEngine", "Cloud Vision OCR failed, falling back: ${it.message}")
             }.getOrNull()
             if (!cloudLines.isNullOrEmpty()) {
-                return@withContext groupLinesIntoBubbles(cloudLines, targetScript, bitmap)
+                val filtered = cloudLines.filter { isValidComicText(it) }
+                return@withContext groupLinesIntoBubbles(filtered, targetScript, bitmap)
             }
         }
 
-        // Tier 4: Gemini Vision OCR for complex broken/italic fonts when AI key mode & High Quality
+        // Tier 4: AI Vision OCR (only if user selected AI_KEY mode & has active keys)
         if (settings.ocrQualityLevel == 2 &&
             settings.engineMode == TranslationEngineMode.AI_KEY &&
             aiKeys.any { it.key.isNotBlank() }
@@ -93,7 +96,7 @@ class OcrEngine(private val translationEngine: TranslationEngine) {
                 val visionBubbles = runCatching {
                     runAiVisionOcr(bitmap, settings, aiKeys, provider)
                 }.onFailure {
-                    Log.w("OcrEngine", "AI Vision OCR failed, falling back to ML Kit: ${it.message}")
+                    Log.w("OcrEngine", "AI Vision OCR failed, falling back: ${it.message}")
                 }.getOrNull()
                 if (!visionBubbles.isNullOrEmpty()) {
                     return@withContext visionBubbles
@@ -101,18 +104,7 @@ class OcrEngine(private val translationEngine: TranslationEngine) {
             }
         }
 
-        // Tier 1 & 2: Google ML Kit v2 with OpenCV enhancement & overlapping tall-strip tiling
-        val tileHeight = when (settings.ocrQualityLevel) {
-            0 -> 2600
-            1 -> 1800
-            else -> 1400
-        }
-        val overlap = when (settings.ocrQualityLevel) {
-            0 -> 180
-            1 -> 260
-            else -> 320
-        }
-
+        // Tier 1 & 2: Google ML Kit v2 with smart upscaling & non-destructive fallback passes
         val effectiveScript = if (settings.sourceLang == "auto") {
             detectedChapterScript ?: autoDetectBestScript(bitmap).also {
                 detectedChapterScript = it
@@ -121,59 +113,97 @@ class OcrEngine(private val translationEngine: TranslationEngine) {
             targetScript
         }
 
+        val tileHeight = when (settings.ocrQualityLevel) {
+            0 -> 2600
+            1 -> 2000
+            else -> 1600
+        }
+        val overlap = when (settings.ocrQualityLevel) {
+            0 -> 220
+            1 -> 320
+            else -> 380
+        }
+
+        // Upscale factor improves ML Kit accuracy dramatically on small/italic comic fonts!
+        val upscale = if (bitmap.width < 1050 && settings.ocrQualityLevel >= 1) 1.5f else 1.0f
+
+        val pass1Lines = mutableListOf<LineBox>()
+        val extraLines = mutableListOf<LineBox>()
+
         val tiles = buildVerticalTiles(bitmap.height, tileHeight, overlap)
         for ((yStart, yEnd) in tiles) {
             val tileH = yEnd - yStart
-            if (tileH < 24) continue
-            val tile = Bitmap.createBitmap(bitmap, 0, yStart, bitmap.width, tileH)
+            if (tileH < 28) continue
+            val rawTile = Bitmap.createBitmap(bitmap, 0, yStart, bitmap.width, tileH)
+            val ocrTile = if (upscale > 1.01f) {
+                Bitmap.createScaledBitmap(
+                    rawTile,
+                    (rawTile.width * upscale).toInt().coerceAtMost(2200),
+                    (rawTile.height * upscale).toInt().coerceAtMost(3200),
+                    true
+                )
+            } else rawTile
 
-            // Pass 1: original tile with active script recognizer
-            val mlLines = runMlKitOnBitmap(tile, effectiveScript)
-            for (line in mlLines) {
-                rawLines.add(offsetLine(line, yStart))
+            val invScale = rawTile.width.toFloat() / ocrTile.width.toFloat()
+
+            // PASS 1 (PRIMARY — ALWAYS TRUSTED): Sharp original tile!
+            val p1 = runMlKitOnBitmap(ocrTile, effectiveScript)
+            for (line in p1) {
+                val mapped = scaleAndOffsetLine(line, invScale, yStart, bitmap.width, bitmap.height)
+                if (isValidComicText(mapped) && !isEdgeTruncated(mapped, yStart, yEnd, tiles.size > 1, bitmap.height)) {
+                    addOrKeepLonger(pass1Lines, mapped)
+                }
             }
 
-            // Pass 2 (Balanced & High Quality): OpenCV CLAHE + Unsharp Mask for italic/broken/stylized fonts
+            // PASS 2 (SUPPLEMENTARY ONLY): OpenCV CLAHE + unsharp mask ONLY fills regions where Pass 1 missed text!
             if (settings.ocrQualityLevel >= 1 && SMangaApp.instance.openCvReady) {
-                val enhanced = enhanceForComplexFonts(tile)
-                val enhancedLines = runMlKitOnBitmap(enhanced, effectiveScript)
-                for (line in enhancedLines) {
-                    val shifted = offsetLine(line, yStart)
-                    if (!isDuplicateLine(shifted, rawLines)) {
-                        rawLines.add(shifted)
+                val enhanced = enhanceForComplexFonts(ocrTile)
+                val p2 = runMlKitOnBitmap(enhanced, effectiveScript)
+                for (line in p2) {
+                    val mapped = scaleAndOffsetLine(line, invScale, yStart, bitmap.width, bitmap.height)
+                    if (isValidComicText(mapped) &&
+                        !isEdgeTruncated(mapped, yStart, yEnd, tiles.size > 1, bitmap.height) &&
+                        !overlapsAny(mapped, pass1Lines, 0.20f) &&
+                        !overlapsAny(mapped, extraLines, 0.35f)
+                    ) {
+                        extraLines.add(mapped)
                     }
                 }
                 enhanced.recycle()
             }
 
-            // Pass 3 (High Quality): inverted pass catches glowing white text on dark/gradient art
+            // PASS 3 (HIGH QUALITY SUPPLEMENTARY): Inverted pass catches glowing white text on dark art
             if (settings.ocrQualityLevel == 2 && SMangaApp.instance.openCvReady) {
-                val inverted = invertBitmap(tile)
-                val invLines = runMlKitOnBitmap(inverted, effectiveScript)
-                for (line in invLines) {
-                    val shifted = offsetLine(line, yStart)
-                    if (!isDuplicateLine(shifted, rawLines)) {
-                        rawLines.add(shifted)
+                val inverted = invertBitmap(ocrTile)
+                val p3 = runMlKitOnBitmap(inverted, effectiveScript)
+                for (line in p3) {
+                    val mapped = scaleAndOffsetLine(line, invScale, yStart, bitmap.width, bitmap.height)
+                    // Require higher confidence / length for inverted pass so SFX/art noise stays ignored
+                    if (isValidComicText(mapped) &&
+                        mapped.text.count { it.isLetter() } >= 3 &&
+                        !isEdgeTruncated(mapped, yStart, yEnd, tiles.size > 1, bitmap.height) &&
+                        !overlapsAny(mapped, pass1Lines, 0.20f) &&
+                        !overlapsAny(mapped, extraLines, 0.35f)
+                    ) {
+                        extraLines.add(mapped)
                     }
                 }
                 inverted.recycle()
             }
 
-            if (tile !== bitmap) tile.recycle()
+            if (ocrTile !== rawTile) ocrTile.recycle()
+            if (rawTile !== bitmap) rawTile.recycle()
         }
 
-        // Deduplicate across tile overlaps & filter junk noise
-        val cleaned = deduplicateLines(rawLines).filter { isValidComicText(it) }
-        groupLinesIntoBubbles(cleaned, effectiveScript, bitmap)
+        val combined = pass1Lines + extraLines
+        groupLinesIntoBubbles(combined, effectiveScript, bitmap)
     }
 
     private suspend fun autoDetectBestScript(bitmap: Bitmap): String {
-        val sampleH = min(bitmap.height, 2200)
+        val sampleH = min(bitmap.height, 2400)
         val sample = if (sampleH < bitmap.height) {
             Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, sampleH)
-        } else {
-            bitmap
-        }
+        } else bitmap
         val candidates = listOf("en", "ko", "ja", "zh")
         var bestScript = "en"
         var bestScore = -1
@@ -181,13 +211,12 @@ class OcrEngine(private val translationEngine: TranslationEngine) {
             val lines = runCatching { runMlKitOnBitmap(sample, sc) }.getOrDefault(emptyList())
             val score = lines.sumOf { line ->
                 val txt = line.text.trim()
-                val scriptBonus = when (sc) {
+                when (sc) {
                     "ko" -> txt.count { it in '\uAC00'..'\uD7AF' || it in '\u3130'..'\u318F' } * 3
                     "ja" -> txt.count { it in '\u3040'..'\u30FF' || it in '\u4E00'..'\u9FFF' } * 3
                     "zh" -> txt.count { it in '\u4E00'..'\u9FFF' } * 2
                     else -> txt.count { it in 'a'..'z' || it in 'A'..'Z' }
                 }
-                scriptBonus
             }
             if (score > bestScore) {
                 bestScore = score
@@ -233,10 +262,6 @@ class OcrEngine(private val translationEngine: TranslationEngine) {
         return out
     }
 
-    /**
-     * Exact same engine class behind Google Translate Lens/Camera:
-     * Google Cloud Vision DOCUMENT_TEXT_DETECTION — excels on broken, italic, skewed, vertical fonts!
-     */
     private suspend fun runGoogleCloudVisionOcr(
         bitmap: Bitmap,
         apiKey: String
@@ -253,7 +278,7 @@ class OcrEngine(private val translationEngine: TranslationEngine) {
         } else bitmap
 
         val baos = ByteArrayOutputStream()
-        scaled.compress(Bitmap.CompressFormat.JPEG, 90, baos)
+        scaled.compress(Bitmap.CompressFormat.JPEG, 92, baos)
         val b64 = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
         if (scaled !== bitmap) scaled.recycle()
 
@@ -267,26 +292,19 @@ class OcrEngine(private val translationEngine: TranslationEngine) {
                 )
             )
         )
-        val url = "https://vision.googleapis.com/v1/images:annotate?key=${apiKey.trim()}"
         val req = Request.Builder()
-            .url(url)
+            .url("https://vision.googleapis.com/v1/images:annotate?key=${apiKey.trim()}")
             .post(payload.toRequestBody("application/json".toMediaType()))
             .build()
 
         httpClient.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) {
-                throw IllegalStateException("Cloud Vision HTTP ${resp.code}")
-            }
-            val bodyStr = resp.body?.string() ?: return@withContext emptyList()
-            val root = gson.fromJson(bodyStr, JsonObject::class.java)
-            val responses = root.getAsJsonArray("responses") ?: return@withContext emptyList()
-            if (responses.size() == 0) return@withContext emptyList()
-            val fullText = responses[0].asJsonObject.getAsJsonObject("fullTextAnnotation")
+            if (!resp.isSuccessful) throw IllegalStateException("Cloud Vision HTTP ${resp.code}")
+            val root = gson.fromJson(resp.body?.string() ?: return@withContext emptyList(), JsonObject::class.java)
+            val pages = root.getAsJsonArray("responses")?.get(0)?.asJsonObject
+                ?.getAsJsonObject("fullTextAnnotation")?.getAsJsonArray("pages")
                 ?: return@withContext emptyList()
-            val pages = fullText.getAsJsonArray("pages") ?: return@withContext emptyList()
             val invScale = 1f / scale
             val lines = mutableListOf<LineBox>()
-
             for (p in pages) {
                 val blocks = p.asJsonObject.getAsJsonArray("blocks") ?: continue
                 for (b in blocks) {
@@ -294,29 +312,22 @@ class OcrEngine(private val translationEngine: TranslationEngine) {
                     for (para in paragraphs) {
                         val words = para.asJsonObject.getAsJsonArray("words") ?: continue
                         val paraText = StringBuilder()
-                        var minX = Int.MAX_VALUE
-                        var minY = Int.MAX_VALUE
-                        var maxX = Int.MIN_VALUE
-                        var maxY = Int.MIN_VALUE
+                        var minX = Int.MAX_VALUE; var minY = Int.MAX_VALUE
+                        var maxX = Int.MIN_VALUE; var maxY = Int.MIN_VALUE
                         for (w in words) {
                             val wObj = w.asJsonObject
                             val symbols = wObj.getAsJsonArray("symbols") ?: continue
-                            val wordStr = StringBuilder()
-                            for (s in symbols) {
-                                wordStr.append(s.asJsonObject.get("text")?.asString ?: "")
-                            }
+                            val ws = StringBuilder()
+                            for (s in symbols) ws.append(s.asJsonObject.get("text")?.asString ?: "")
                             if (paraText.isNotEmpty()) paraText.append(" ")
-                            paraText.append(wordStr)
-                            val verts = wObj.getAsJsonObject("boundingBox")?.getAsJsonArray("vertices")
-                                ?: continue
+                            paraText.append(ws)
+                            val verts = wObj.getAsJsonObject("boundingBox")?.getAsJsonArray("vertices") ?: continue
                             for (v in verts) {
                                 val vo = v.asJsonObject
                                 val x = ((vo.get("x")?.asFloat ?: 0f) * invScale).toInt()
                                 val y = ((vo.get("y")?.asFloat ?: 0f) * invScale).toInt()
-                                minX = min(minX, x)
-                                minY = min(minY, y)
-                                maxX = max(maxX, x)
-                                maxY = max(maxY, y)
+                                minX = min(minX, x); minY = min(minY, y)
+                                maxX = max(maxX, x); maxY = max(maxY, y)
                             }
                         }
                         if (paraText.isNotBlank() && maxX > minX && maxY > minY) {
@@ -337,9 +348,6 @@ class OcrEngine(private val translationEngine: TranslationEngine) {
         }
     }
 
-    /**
-     * AI Vision OCR + direct bubble translation for extreme broken/italic/SFX fonts!
-     */
     private suspend fun runAiVisionOcr(
         bitmap: Bitmap,
         settings: TranslationSettings,
@@ -349,110 +357,59 @@ class OcrEngine(private val translationEngine: TranslationEngine) {
         val targetLangName = TranslationEngine.langName(settings.targetLang)
         val prompt = """
             You are an expert manga/manhwa OCR and translator.
-            Detect ALL speech bubbles, narration boxes, and dialogue text in this image (including italic, skewed, broken, stylized, vertical, or multi-color gradient bubbles).
-            Return ONLY valid JSON array (no markdown fences) where each item is:
-            {"box":[ymin,xmin,ymax,xmax],"text":"original text","translated":"natural $targetLangName translation"}
-            Use normalized coordinates 0..1000. Ignore watermarks/URLs.
+            Detect ALL dialogue speech bubbles and narration boxes in this image (including italic, skewed, broken, or gradient bubbles).
+            Ignore credit banners, Discord links, watermarks, and tiny sound effects.
+            Return ONLY a valid JSON array (no markdown fences):
+            [{"box":[ymin,xmin,ymax,xmax],"text":"exact original text","translated":"accurate natural $targetLangName translation"}]
+            Coordinates are normalized 0..1000.
         """.trimIndent()
-
-        val jsonText = translationEngine.callVisionWithKeyRotation(
-            bitmap = bitmap,
-            prompt = prompt,
-            settings = settings,
-            keys = aiKeys,
-            provider = provider
-        ) ?: return@withContext emptyList()
-
-        parseAiVisionBubbles(jsonText, bitmap.width, bitmap.height, settings.sourceLang)
-    }
-
-    private fun parseAiVisionBubbles(
-        raw: String,
-        imgW: Int,
-        imgH: Int,
-        script: String
-    ): List<DetectedBubble> {
-        val cleaned = raw
-            .replace("```json", "")
-            .replace("```", "")
-            .trim()
-        val start = cleaned.indexOf('[')
-        val end = cleaned.lastIndexOf(']')
-        if (start == -1 || end <= start) return emptyList()
-        val slice = cleaned.substring(start, end + 1)
-
-        return runCatching {
-            val arr = gson.fromJson(slice, com.google.gson.JsonArray::class.java)
-            val result = mutableListOf<DetectedBubble>()
-            for (el in arr) {
+        val raw = translationEngine.callVisionWithKeyRotation(bitmap, prompt, settings, aiKeys, provider)
+            ?: return@withContext emptyList()
+        val cleaned = raw.replace("```json", "").replace("```", "").trim()
+        val s = cleaned.indexOf('['); val e = cleaned.lastIndexOf(']')
+        if (s == -1 || e <= s) return@withContext emptyList()
+        runCatching {
+            val arr = gson.fromJson(cleaned.substring(s, e + 1), JsonArray::class.java)
+            arr.mapNotNull { el ->
                 val obj = el.asJsonObject
-                val box = obj.getAsJsonArray("box") ?: continue
-                if (box.size() < 4) continue
-                val top = ((box[0].asFloat / 1000f) * imgH).toInt().coerceIn(0, imgH - 1)
-                val left = ((box[1].asFloat / 1000f) * imgW).toInt().coerceIn(0, imgW - 1)
-                val bottom = ((box[2].asFloat / 1000f) * imgH).toInt().coerceIn(top + 1, imgH)
-                val right = ((box[3].asFloat / 1000f) * imgW).toInt().coerceIn(left + 1, imgW)
-                val orig = obj.get("text")?.asString?.trim() ?: ""
+                val box = obj.getAsJsonArray("box") ?: return@mapNotNull null
+                if (box.size() < 4) return@mapNotNull null
+                val top = ((box[0].asFloat / 1000f) * bitmap.height).toInt().coerceIn(0, bitmap.height - 1)
+                val left = ((box[1].asFloat / 1000f) * bitmap.width).toInt().coerceIn(0, bitmap.width - 1)
+                val bottom = ((box[2].asFloat / 1000f) * bitmap.height).toInt().coerceIn(top + 1, bitmap.height)
+                val right = ((box[3].asFloat / 1000f) * bitmap.width).toInt().coerceIn(left + 1, bitmap.width)
+                val orig = obj.get("text")?.asString?.trim() ?: return@mapNotNull null
                 val trans = obj.get("translated")?.asString?.trim() ?: ""
-                if (orig.isBlank()) continue
-                result.add(
-                    DetectedBubble(
-                        left = left,
-                        top = top,
-                        right = right,
-                        bottom = bottom,
-                        lines = listOf(LineBox(left, top, right, bottom, orig)),
-                        originalText = orig,
-                        translatedText = trans,
-                        scriptCode = script
-                    )
-                )
+                if (orig.isBlank()) return@mapNotNull null
+                DetectedBubble(left, top, right, bottom, listOf(LineBox(left, top, right, bottom, orig)), orig, trans, settings.sourceLang)
             }
-            result
         }.getOrDefault(emptyList())
     }
 
-    /**
-     * OpenCV CLAHE contrast boost + unsharp mask sharpens broken, italic & glowing fonts
-     * so ML Kit catches nearly twice as many stylized manga lines.
-     */
     private fun enhanceForComplexFonts(src: Bitmap): Bitmap {
-        val mat = Mat()
-        Utils.bitmapToMat(src, mat)
-        val bgr = Mat()
-        Imgproc.cvtColor(mat, bgr, Imgproc.COLOR_RGBA2BGR)
-        val lab = Mat()
-        Imgproc.cvtColor(bgr, lab, Imgproc.COLOR_BGR2Lab)
-        val channels = ArrayList<Mat>(3)
-        Core.split(lab, channels)
-        val clahe = Imgproc.createCLAHE(2.4, Size(8.0, 8.0))
+        val mat = Mat(); Utils.bitmapToMat(src, mat)
+        val bgr = Mat(); Imgproc.cvtColor(mat, bgr, Imgproc.COLOR_RGBA2BGR)
+        val lab = Mat(); Imgproc.cvtColor(bgr, lab, Imgproc.COLOR_BGR2Lab)
+        val channels = ArrayList<Mat>(3); Core.split(lab, channels)
+        val clahe = Imgproc.createCLAHE(2.0, Size(8.0, 8.0))
         clahe.apply(channels[0], channels[0])
         Core.merge(channels, lab)
         Imgproc.cvtColor(lab, bgr, Imgproc.COLOR_Lab2BGR)
-
-        // Unsharp mask for crisp thin/broken strokes
-        val blurred = Mat()
-        Imgproc.GaussianBlur(bgr, blurred, Size(0.0, 0.0), 1.5)
-        Core.addWeighted(bgr, 1.55, blurred, -0.55, 0.0, bgr)
-
-        val outRgba = Mat()
-        Imgproc.cvtColor(bgr, outRgba, Imgproc.COLOR_BGR2RGBA)
-        val outBmp = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
-        Utils.matToBitmap(outRgba, outBmp)
-
-        mat.release(); bgr.release(); lab.release(); blurred.release(); outRgba.release()
+        val blurred = Mat(); Imgproc.GaussianBlur(bgr, blurred, Size(0.0, 0.0), 1.3)
+        Core.addWeighted(bgr, 1.4, blurred, -0.4, 0.0, bgr)
+        val rgba = Mat(); Imgproc.cvtColor(bgr, rgba, Imgproc.COLOR_BGR2RGBA)
+        val out = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
+        Utils.matToBitmap(rgba, out)
+        mat.release(); bgr.release(); lab.release(); blurred.release(); rgba.release()
         channels.forEach { it.release() }
-        return outBmp
+        return out
     }
 
     private fun invertBitmap(src: Bitmap): Bitmap {
-        val mat = Mat()
-        Utils.bitmapToMat(src, mat)
-        val rgb = Mat()
-        Imgproc.cvtColor(mat, rgb, Imgproc.COLOR_RGBA2RGB)
+        val mat = Mat(); Utils.bitmapToMat(src, mat)
+        val rgb = Mat(); Imgproc.cvtColor(mat, rgb, Imgproc.COLOR_RGBA2RGB)
         Core.bitwise_not(rgb, rgb)
-        val rgba = Mat()
-        Imgproc.cvtColor(rgb, rgba, Imgproc.COLOR_RGB2RGBA)
+        val rgba = Mat(); Imgproc.cvtColor(rgb, rgba, Imgproc.COLOR_RGB2RGBA)
         val out = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
         Utils.matToBitmap(rgba, out)
         mat.release(); rgb.release(); rgba.release()
@@ -472,57 +429,81 @@ class OcrEngine(private val translationEngine: TranslationEngine) {
         return tiles
     }
 
-    private fun offsetLine(l: LineBox, dy: Int): LineBox {
-        return l.copy(
-            top = l.top + dy,
-            bottom = l.bottom + dy,
-            polygon = l.polygon.map { (x, y) -> Pair(x, y + dy) }
+    private fun scaleAndOffsetLine(l: LineBox, scale: Float, dy: Int, maxW: Int, maxH: Int): LineBox {
+        return LineBox(
+            left = (l.left * scale).toInt().coerceIn(0, maxW - 1),
+            top = ((l.top * scale).toInt() + dy).coerceIn(0, maxH - 1),
+            right = (l.right * scale).toInt().coerceIn(1, maxW),
+            bottom = ((l.bottom * scale).toInt() + dy).coerceIn(1, maxH),
+            text = l.text,
+            polygon = l.polygon.map { (x, y) ->
+                Pair((x * scale).toInt().coerceIn(0, maxW - 1), ((y * scale).toInt() + dy).coerceIn(0, maxH - 1))
+            }
         )
     }
 
-    private fun isDuplicateLine(candidate: LineBox, existing: List<LineBox>): Boolean {
-        val cRect = Rect(candidate.left, candidate.top, candidate.right, candidate.bottom)
-        val cArea = (cRect.width() * cRect.height()).coerceAtLeast(1)
-        for (e in existing) {
-            val eRect = Rect(e.left, e.top, e.right, e.bottom)
-            if (!Rect.intersects(cRect, eRect)) continue
-            val ix = min(cRect.right, eRect.right) - max(cRect.left, eRect.left)
-            val iy = min(cRect.bottom, eRect.bottom) - max(cRect.top, eRect.top)
-            val inter = (ix * iy).coerceAtLeast(0)
-            val eArea = (eRect.width() * eRect.height()).coerceAtLeast(1)
-            val iou = inter.toFloat() / min(cArea, eArea).toFloat()
-            if (iou > 0.45f) return true
-        }
-        return false
+    private fun isEdgeTruncated(l: LineBox, yStart: Int, yEnd: Int, isTiled: Boolean, totalH: Int): Boolean {
+        if (!isTiled) return false
+        val nearTopCut = yStart > 0 && (l.top - yStart) < 12
+        val nearBotCut = yEnd < totalH && (yEnd - l.bottom) < 12
+        return nearTopCut || nearBotCut
     }
 
-    private fun deduplicateLines(lines: List<LineBox>): List<LineBox> {
-        val sorted = lines.sortedByDescending { it.text.length }
-        val kept = mutableListOf<LineBox>()
-        for (l in sorted) {
-            if (!isDuplicateLine(l, kept)) kept.add(l)
+    private fun addOrKeepLonger(list: MutableList<LineBox>, candidate: LineBox) {
+        val idx = list.indexOfFirst { overlapRatio(it, candidate) > 0.45f }
+        if (idx == -1) {
+            list.add(candidate)
+        } else if (candidate.text.length > list[idx].text.length) {
+            list[idx] = candidate
         }
-        return kept
+    }
+
+    private fun overlapsAny(candidate: LineBox, existing: List<LineBox>, threshold: Float): Boolean {
+        return existing.any { overlapRatio(candidate, it) > threshold }
+    }
+
+    private fun overlapRatio(a: LineBox, b: LineBox): Float {
+        val ar = Rect(a.left, a.top, a.right, a.bottom)
+        val br = Rect(b.left, b.top, b.right, b.bottom)
+        if (!Rect.intersects(ar, br)) return 0f
+        val ix = min(ar.right, br.right) - max(ar.left, br.left)
+        val iy = min(ar.bottom, br.bottom) - max(ar.top, br.top)
+        val inter = (ix * iy).coerceAtLeast(0).toFloat()
+        val minArea = min((ar.width() * ar.height()).coerceAtLeast(1), (br.width() * br.height()).coerceAtLeast(1)).toFloat()
+        return inter / minArea
     }
 
     private fun isValidComicText(line: LineBox): Boolean {
         val t = line.text.trim()
         if (t.isEmpty()) return false
-        if (t.length == 1 && !t[0].isLetter() && t[0] != '?' && t[0] != '!') return false
         val w = line.right - line.left
         val h = line.bottom - line.top
-        if (w < 10 || h < 8) return false
-        // Skip tiny watermark URLs / page numbers
+        if (w < 14 || h < 10) return false
+
         val lower = t.lowercase()
-        if (lower.matches(Regex("^\\d{1,3}$")) && h < 22) return false
-        if (lower.contains(".com") && lower.contains("read on")) return false
+        // Ignore pure numbers, page badges, URLs, and scanlation credit noise
+        if (lower.matches(Regex("^[\\d\\s.,:!?/\\-_]+$"))) return false
+        if (lower.contains("discord") || lower.contains("asura.gg") || lower.contains("asurascans") ||
+            lower.contains("asuracomic") || lower.contains("patreon") || lower.contains("read on") ||
+            lower.contains("bookmark") || lower.contains("support us")
+        ) return false
+
+        // Reject random mixed-case decorative OCR gibberish (e.g., "DFaljen iKbgubnja")
+        val letters = t.filter { it in 'a'..'z' || it in 'A'..'Z' }
+        if (letters.length >= 6) {
+            val vowels = letters.count { it.lowercaseChar() in "aeiouy" }
+            val vowelRatio = vowels.toFloat() / letters.length
+            if (vowelRatio < 0.14f) return false
+            // Multiple random uppercase letters inside lowercase words indicate garbled banner OCR
+            val words = t.split(Regex("\\s+"))
+            val weirdCaseWords = words.count { wd ->
+                wd.length >= 5 && wd.drop(1).any { it.isUpperCase() } && wd.any { it.isLowerCase() }
+            }
+            if (weirdCaseWords >= 1 && words.size <= 3) return false
+        }
         return true
     }
 
-    /**
-     * Groups adjacent OCR lines belonging to the same speech bubble using spatial proximity
-     * and horizontal/vertical alignment so multi-line English/Korean/Japanese dialogue translates cohesively.
-     */
     private fun groupLinesIntoBubbles(
         lines: List<LineBox>,
         script: String,
@@ -553,14 +534,12 @@ class OcrEngine(private val translationEngine: TranslationEngine) {
                     val cand = sorted[j]
                     val cH = (cand.bottom - cand.top).toFloat()
                     val cCenterX = (cand.left + cand.right) / 2f
-
-                    // Vertical gap check: lines inside one speech bubble sit within ~1.15 line heights
                     val vGap = max(cand.top - gBottom, gTop - cand.bottom)
                     val hGap = max(cand.left - gRight, gLeft - cand.right)
 
-                    val horizontallyAligned = abs(cCenterX - gCenterX) <= max(gWidth, (cand.right - cand.left).toFloat()) * 0.65f
-                    val similarHeight = cH in (avgLineH * 0.45f)..(avgLineH * 2.15f)
-                    val closeVertically = vGap <= avgLineH * 1.15f && hGap <= avgLineH * 1.2f
+                    val horizontallyAligned = abs(cCenterX - gCenterX) <= max(gWidth, (cand.right - cand.left).toFloat()) * 0.62f
+                    val similarHeight = cH in (avgLineH * 0.48f)..(avgLineH * 2.0f)
+                    val closeVertically = vGap <= avgLineH * 1.1f && hGap <= avgLineH * 1.0f
 
                     if (horizontallyAligned && similarHeight && closeVertically) {
                         group.add(cand)
@@ -570,12 +549,13 @@ class OcrEngine(private val translationEngine: TranslationEngine) {
                 }
             }
 
-            val orderedLines = group.sortedWith(compareBy({ it.top }, { it.left }))
-            val left = orderedLines.minOf { it.left }.coerceIn(0, bitmap.width - 1)
-            val top = orderedLines.minOf { it.top }.coerceIn(0, bitmap.height - 1)
-            val right = orderedLines.maxOf { it.right }.coerceIn(left + 1, bitmap.width)
-            val bottom = orderedLines.maxOf { it.bottom }.coerceIn(top + 1, bitmap.height)
-            val text = orderedLines.joinToString(" ") { it.text }.replace(Regex("\\s+"), " ").trim()
+            // Preserve strict top-to-bottom reading order inside the speech bubble
+            val ordered = group.sortedWith(compareBy({ it.top / 10 }, { it.left }))
+            val left = ordered.minOf { it.left }.coerceIn(0, bitmap.width - 1)
+            val top = ordered.minOf { it.top }.coerceIn(0, bitmap.height - 1)
+            val right = ordered.maxOf { it.right }.coerceIn(left + 1, bitmap.width)
+            val bottom = ordered.maxOf { it.bottom }.coerceIn(top + 1, bitmap.height)
+            val text = ordered.joinToString(" ") { it.text }.replace(Regex("\\s+"), " ").trim()
 
             bubbles.add(
                 DetectedBubble(
@@ -583,7 +563,7 @@ class OcrEngine(private val translationEngine: TranslationEngine) {
                     top = top,
                     right = right,
                     bottom = bottom,
-                    lines = orderedLines,
+                    lines = ordered,
                     originalText = text,
                     scriptCode = script
                 )
@@ -592,12 +572,10 @@ class OcrEngine(private val translationEngine: TranslationEngine) {
         return bubbles
     }
 
-    private fun resolveScript(sourceLang: String): String {
-        return when (sourceLang.lowercase()) {
-            "ja", "jp" -> "ja"
-            "ko", "kr" -> "ko"
-            "zh", "zh-cn", "zh-tw" -> "zh"
-            else -> "en"
-        }
+    private fun resolveScript(sourceLang: String): String = when (sourceLang.lowercase()) {
+        "ja", "jp" -> "ja"
+        "ko", "kr" -> "ko"
+        "zh", "zh-cn", "zh-tw" -> "zh"
+        else -> "en"
     }
 }

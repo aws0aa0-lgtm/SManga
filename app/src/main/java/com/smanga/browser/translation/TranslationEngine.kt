@@ -79,7 +79,7 @@ class TranslationEngine {
         }
     }
 
-    /** Real Google Translate gtx API with contextual newline batching + per-line fallback */
+    /** Real Google Translate gtx API with sentence-case normalization & collision-free batching */
     private suspend fun translateOnlineGoogle(
         texts: List<String>,
         sourceLang: String,
@@ -87,22 +87,61 @@ class TranslationEngine {
     ): List<String> = withContext(Dispatchers.IO) {
         val sl = if (sourceLang.isBlank()) "auto" else sourceLang
         val tl = if (targetLang.isBlank()) "ar" else targetLang
+        val normalized = texts.map { normalizeComicCase(it) }
 
-        // Fast batch call using unique delimiter so pronouns stay consistent across bubbles
-        val sep = "\n###\n"
-        val joined = texts.joinToString(sep)
+        if (normalized.size == 1) {
+            return@withContext listOf(
+                runCatching { callGoogleGtx(normalized[0], sl, tl) }.getOrElse {
+                    runCatching { callMyMemory(normalized[0], sl, tl) }.getOrDefault(texts[0])
+                }
+            )
+        }
+
+        // Fast batch call using delimiter Google Translate never swallows
+        val sep = "\n\n[[[SM]]]\n\n"
+        val joined = normalized.joinToString(sep)
         val batched = runCatching { callGoogleGtx(joined, sl, tl) }.getOrNull()
         if (batched != null) {
-            val parts = batched.split(Regex("\\s*###\\s*")).map { it.trim() }
-            if (parts.size == texts.size) return@withContext parts
-        }
-
-        // Fallback: individual requests (guaranteed alignment)
-        texts.map { txt ->
-            runCatching { callGoogleGtx(txt, sl, tl) }.getOrElse {
-                runCatching { callMyMemory(txt, sl, tl) }.getOrDefault(txt)
+            val parts = batched.split(Regex("\\s*\\[\\[\\[SM\\]\\]\\]\\s*")).map { it.trim() }
+            if (parts.size == normalized.size && parts.all { it.isNotEmpty() }) {
+                return@withContext parts
             }
         }
+
+        // Guaranteed per-bubble alignment fallback
+        normalized.mapIndexed { idx, txt ->
+            runCatching { callGoogleGtx(txt, sl, tl) }.getOrElse {
+                runCatching { callMyMemory(txt, sl, tl) }.getOrDefault(texts[idx])
+            }
+        }
+    }
+
+    /**
+     * Converts ALL-CAPS comic English ("STOP RESISTING. IT'S POINTLESS.") into natural sentence case
+     * so Google Translate stops dropping words like "NEVER" or turning words into acronyms like "IRS"!
+     */
+    private fun normalizeComicCase(input: String): String {
+        val t = input.trim()
+        val letters = t.filter { it.isLetter() && it in 'A'..'z' }
+        if (letters.length < 4) return t
+        val upperRatio = letters.count { it.isUpperCase() }.toFloat() / letters.length
+        if (upperRatio < 0.78f) return t
+
+        val lower = t.lowercase()
+        val sb = StringBuilder(lower.length)
+        var capNext = true
+        for (i in lower.indices) {
+            val ch = lower[i]
+            if (capNext && ch.isLetter()) {
+                sb.append(ch.uppercaseChar())
+                capNext = false
+            } else {
+                sb.append(ch)
+            }
+            if (ch == '.' || ch == '!' || ch == '?' || ch == '\n') capNext = true
+        }
+        // Keep standalone English pronoun "I" / "I'm" / "I'll" / "I've" / "I'd" capitalized
+        return sb.toString().replace(Regex("\\bi(?=\\s|'|\\.|,|!|\\?|$)"), "I")
     }
 
     private fun callGoogleGtx(text: String, sl: String, tl: String): String {

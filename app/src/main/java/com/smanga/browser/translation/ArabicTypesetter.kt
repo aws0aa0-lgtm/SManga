@@ -3,15 +3,16 @@ package com.smanga.browser.translation
 import android.graphics.*
 import android.text.Layout
 import android.text.StaticLayout
+import android.text.TextDirectionHeuristics
 import android.text.TextPaint
 import com.smanga.browser.model.*
 import kotlin.math.abs
 
 /**
- * Native Android StaticLayout Arabic RTL typesetter.
- * Guarantees crisp Arabic glyph shaping, ligatures, diacritics, balanced wrapping,
- * binary-search auto-fit inside each speech bubble, original ink color matching,
- * and subtle outline halo on complex/gradient artwork backgrounds.
+ * Clean comic-grade Arabic RTL typesetter.
+ *  - SOLID_WHITE bubbles: crisp sharp dark-black Arabic text, ZERO outline halo.
+ *  - SOLID_BLACK bubbles: crisp sharp white Arabic text, ZERO outline halo.
+ *  - GRADIENT_OR_COMPLEX bubbles: clean readable text with thin balanced contrast halo.
  */
 class ArabicTypesetter {
 
@@ -30,9 +31,9 @@ class ArabicTypesetter {
             val fillColor = resolveTextColor(bubble, settings.colorMode)
             val strokeColor = contrastStrokeColor(fillColor)
 
-            // Expand drawing box slightly so Arabic text breathes comfortably inside oval bubbles
-            val padX = (bubble.width * 0.08f).toInt().coerceIn(4, 16)
-            val padY = (bubble.height * 0.06f).toInt().coerceIn(3, 12)
+            // Comfortable padding around bubble text area
+            val padX = (bubble.width * 0.10f).toInt().coerceIn(4, 20)
+            val padY = (bubble.height * 0.08f).toInt().coerceIn(3, 14)
             val drawLeft = (bubble.left - padX).coerceAtLeast(2)
             val drawTop = (bubble.top - padY).coerceAtLeast(2)
             val drawRight = (bubble.right + padX).coerceAtMost(cleanedBitmap.width - 2)
@@ -40,11 +41,10 @@ class ArabicTypesetter {
             val boxW = (drawRight - drawLeft).coerceAtLeast(24)
             val boxH = (drawBottom - drawTop).coerceAtLeast(20)
 
-            val scaleFactor = (settings.textScalePercent / 100f).coerceIn(0.5f, 2.0f)
+            val scaleFactor = (settings.textScalePercent / 100f).coerceIn(0.6f, 1.8f)
 
-            // Binary-search optimal font size that fits cleanly inside the bubble
             val bestSize = findBestFontSize(text, boxW, boxH, typeface) * scaleFactor
-            val clampedSize = bestSize.coerceIn(11f, maxOf(72f, boxH * 0.72f))
+            val clampedSize = bestSize.coerceIn(11f, maxOf(64f, boxH * 0.65f))
 
             val paint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
                 this.typeface = typeface
@@ -61,14 +61,15 @@ class ArabicTypesetter {
             canvas.save()
             canvas.translate(tx, ty.coerceAtLeast(2f))
 
-            // Draw crisp outline halo on gradient/complex art backgrounds so text pops cleanly!
+            // Draw thin, clean outline halo ONLY on multi-color / gradient art backgrounds!
             if (bubble.bubbleType == BubbleType.GRADIENT_OR_COMPLEX) {
                 val strokePaint = TextPaint(paint).apply {
                     style = Paint.Style.STROKE
-                    strokeWidth = (clampedSize * 0.14f).coerceIn(2.0f, 5.5f)
+                    strokeWidth = (clampedSize * 0.10f).coerceIn(1.5f, 3.2f)
                     strokeJoin = Paint.Join.ROUND
+                    strokeCap = Paint.Cap.ROUND
                     color = strokeColor
-                    alpha = 210
+                    alpha = 200
                 }
                 buildStaticLayout(text, strokePaint, boxW).draw(canvas)
             }
@@ -86,14 +87,14 @@ class ArabicTypesetter {
         typeface: Typeface
     ): Float {
         var lo = 10f
-        var hi = (maxH * 0.65f).coerceIn(14f, 68f)
+        var hi = (maxH * 0.60f).coerceIn(14f, 62f)
         var best = lo
         val paint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply { this.typeface = typeface }
         repeat(10) {
             val mid = (lo + hi) / 2f
             paint.textSize = mid
             val layout = buildStaticLayout(text, paint, maxW)
-            if (layout.height <= maxH * 1.04f && !hasClippedLine(layout, maxW)) {
+            if (layout.height <= maxH * 1.02f && !hasClippedLine(layout, maxW)) {
                 best = mid
                 lo = mid
             } else {
@@ -113,7 +114,8 @@ class ArabicTypesetter {
     private fun buildStaticLayout(text: String, paint: TextPaint, width: Int): StaticLayout {
         return StaticLayout.Builder.obtain(text, 0, text.length, paint, width.coerceAtLeast(16))
             .setAlignment(Layout.Alignment.ALIGN_CENTER)
-            .setLineSpacing(0f, 1.06f)
+            .setTextDirection(TextDirectionHeuristics.RTL)
+            .setLineSpacing(0f, 1.08f)
             .setIncludePad(false)
             .build()
     }
@@ -129,19 +131,24 @@ class ArabicTypesetter {
 
     private fun resolveTextColor(bubble: DetectedBubble, mode: TranslationColorMode): Int {
         return when (mode) {
-            TranslationColorMode.BLACK -> Color.rgb(18, 18, 22)
+            TranslationColorMode.BLACK -> Color.rgb(16, 16, 20)
             TranslationColorMode.WHITE -> Color.WHITE
             TranslationColorMode.AUTO_CONTRAST -> {
-                if (luminance(bubble.backgroundColor) > 130.0) Color.rgb(18, 18, 22) else Color.WHITE
+                if (luminance(bubble.backgroundColor) > 130.0) Color.rgb(16, 16, 20) else Color.WHITE
             }
             TranslationColorMode.ORIGINAL -> {
-                val bgLum = luminance(bubble.backgroundColor)
-                val inkLum = luminance(bubble.textColor)
-                // Guard readability if OCR sampled a low-contrast edge pixel
-                if (abs(bgLum - inkLum) < 60.0) {
-                    if (bgLum > 130.0) Color.rgb(18, 18, 22) else Color.WHITE
-                } else {
-                    bubble.textColor
+                when (bubble.bubbleType) {
+                    BubbleType.SOLID_WHITE -> Color.rgb(16, 16, 20)
+                    BubbleType.SOLID_BLACK -> Color.WHITE
+                    BubbleType.GRADIENT_OR_COMPLEX -> {
+                        val bgLum = luminance(bubble.backgroundColor)
+                        val inkLum = luminance(bubble.textColor)
+                        if (abs(bgLum - inkLum) < 70.0) {
+                            if (bgLum > 130.0) Color.rgb(16, 16, 20) else Color.WHITE
+                        } else {
+                            bubble.textColor
+                        }
+                    }
                 }
             }
         }

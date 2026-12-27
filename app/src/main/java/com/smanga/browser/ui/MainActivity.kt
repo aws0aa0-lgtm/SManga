@@ -25,7 +25,11 @@ import androidx.core.content.ContextCompat
 import androidx.core.content.pm.ShortcutInfoCompat
 import androidx.core.content.pm.ShortcutManagerCompat
 import androidx.core.graphics.drawable.IconCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.lifecycleScope
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
 import com.smanga.browser.R
 import com.smanga.browser.SMangaApp
 import com.smanga.browser.databinding.ActivityMainBinding
@@ -68,6 +72,15 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
+
+        // Fix Android 15+ edge-to-edge: prevent overlap with status bar clock/battery and bottom nav buttons!
+        ViewCompat.setOnApplyWindowInsetsListener(binding.rootContainer) { view, windowInsets ->
+            val bars = windowInsets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+            )
+            view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            windowInsets
+        }
 
         setupListeners()
         setupBackNavigation()
@@ -255,6 +268,8 @@ class MainActivity : AppCompatActivity() {
             setBackgroundColor(ContextCompat.getColor(this@MainActivity, R.color.chrome_bar_bg))
             settings.apply {
                 javaScriptEnabled = true
+                javaScriptCanOpenWindowsAutomatically = false
+                setSupportMultipleWindows(true)
                 domStorageEnabled = true
                 databaseEnabled = !tab.isIncognito
                 loadWithOverviewMode = true
@@ -269,6 +284,27 @@ class MainActivity : AppCompatActivity() {
                     userAgentString = DESKTOP_UA
                 }
             }
+            // Inject anti-popup + anti-popunder + cosmetic CSS shield BEFORE any page script runs!
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+                runCatching {
+                    WebViewCompat.addDocumentStartJavaScript(
+                        this,
+                        adBlocker.buildDocumentStartShieldJs(),
+                        setOf("*")
+                    )
+                }
+            }
+            addJavascriptInterface(object {
+                @JavascriptInterface
+                fun onPopupBlocked(url: String) {
+                    adBlocker.recordExternalBlock(url)
+                    tab.blockedOnPage += 1
+                    runOnUiThread {
+                        if (tab.id == activeTabId) updateShieldBadge(tab.blockedOnPage)
+                    }
+                }
+            }, "SMangaShield")
+
             CookieManager.getInstance().setAcceptCookie(!tab.isIncognito)
             CookieManager.getInstance().setAcceptThirdPartyCookies(this, !tab.isIncognito)
             setFindListener { active, count, _ ->
@@ -280,6 +316,44 @@ class MainActivity : AppCompatActivity() {
             }
 
             webChromeClient = object : WebChromeClient() {
+                /** Block ALL unauthorized popup / popunder windows triggered by manga ad scripts! */
+                override fun onCreateWindow(
+                    view: WebView?,
+                    isDialog: Boolean,
+                    isUserGesture: Boolean,
+                    resultMsg: Message?
+                ): Boolean {
+                    val pageHost = extractHost(tab.url)
+                    if (!adBlocker.isEnabledForHost(pageHost)) return false
+                    // Always block automatic/script popups and ad redirect windows
+                    val transport = resultMsg?.obj as? WebView.WebViewTransport
+                    val checker = WebView(this@MainActivity).apply {
+                        webViewClient = object : WebViewClient() {
+                            override fun shouldOverrideUrlLoading(v: WebView?, req: WebResourceRequest?): Boolean {
+                                val target = req?.url?.toString() ?: return true
+                                val tHost = extractHost(target)
+                                val sameSite = !pageHost.isNullOrBlank() && !tHost.isNullOrBlank() &&
+                                    (tHost == pageHost || tHost.endsWith(".$pageHost") || pageHost.endsWith(".$tHost"))
+                                if (sameSite && isUserGesture && !adBlocker.isKnownAdDomain(target)) {
+                                    navigateCurrentTab(target)
+                                } else {
+                                    adBlocker.recordExternalBlock(target)
+                                    tab.blockedOnPage += 1
+                                    if (tab.id == activeTabId) updateShieldBadge(tab.blockedOnPage)
+                                }
+                                v?.destroy()
+                                return true
+                            }
+                        }
+                    }
+                    transport?.webView = checker
+                    resultMsg?.sendToTarget()
+                    adBlocker.recordExternalBlock("popup")
+                    tab.blockedOnPage += 1
+                    if (tab.id == activeTabId) updateShieldBadge(tab.blockedOnPage)
+                    return true
+                }
+
                 override fun onProgressChanged(view: WebView?, newProgress: Int) {
                     if (tab.id != activeTabId) return
                     if (newProgress in 1..99 && tab.url.isNotBlank()) {
@@ -330,13 +404,18 @@ class MainActivity : AppCompatActivity() {
                 ): Boolean {
                     val uri = request?.url ?: return false
                     val scheme = uri.scheme?.lowercase() ?: return false
+                    val targetStr = uri.toString()
                     if (scheme != "http" && scheme != "https" && scheme != "about") {
-                        return true // Block intrusive app-redirect ad schemes
+                        adBlocker.recordExternalBlock(targetStr)
+                        tab.blockedOnPage += 1
+                        if (tab.id == activeTabId) updateShieldBadge(tab.blockedOnPage)
+                        return true // Block intrusive intent://, market://, tg:// ad redirects
                     }
-                    // Block obvious popup ad redirect hosts on manga sites
                     val pageHost = extractHost(tab.url)
-                    if (adBlocker.isEnabledForHost(pageHost) && adBlocker.shouldBlock(uri.toString(), pageHost, false)) {
-                        Toast.makeText(this@MainActivity, "تم حظر تحويل إعلاني", Toast.LENGTH_SHORT).show()
+                    if (adBlocker.isEnabledForHost(pageHost) && adBlocker.isKnownAdDomain(targetStr)) {
+                        adBlocker.recordExternalBlock(targetStr)
+                        tab.blockedOnPage += 1
+                        if (tab.id == activeTabId) updateShieldBadge(tab.blockedOnPage)
                         return true
                     }
                     return false
@@ -348,9 +427,20 @@ class MainActivity : AppCompatActivity() {
                     tab.blockedOnPage = 0
                     tab.isTranslated = false
                     tab.showOriginal = false
+                    val host = extractHost(url)
+                    if (view != null && adBlocker.isEnabledForHost(host)) {
+                        view.evaluateJavascript(adBlocker.buildDocumentStartShieldJs(), null)
+                    }
                     if (tab.id == activeTabId) {
                         updateOmniboxForTab(tab)
                         updateShieldBadge(0)
+                    }
+                }
+
+                override fun onPageCommitVisible(view: WebView?, url: String?) {
+                    val host = extractHost(url)
+                    if (view != null && adBlocker.isEnabledForHost(host)) {
+                        view.evaluateJavascript(adBlocker.buildShieldInjectionJs(host), null)
                     }
                 }
 

@@ -58,6 +58,15 @@ class ComicReaderActivity : AppCompatActivity() {
         binding = ActivityComicReaderBinding.inflate(layoutInflater)
         setContentView(binding.root)
 
+        androidx.core.view.ViewCompat.setOnApplyWindowInsetsListener(binding.root) { view, windowInsets ->
+            val bars = windowInsets.getInsets(
+                androidx.core.view.WindowInsetsCompat.Type.systemBars() or
+                    androidx.core.view.WindowInsetsCompat.Type.displayCutout()
+            )
+            view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            windowInsets
+        }
+
         adapter = PageAdapter(pages)
         binding.rvReaderPages.layoutManager = LinearLayoutManager(this)
         binding.rvReaderPages.adapter = adapter

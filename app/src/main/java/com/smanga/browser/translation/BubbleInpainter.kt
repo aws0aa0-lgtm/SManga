@@ -16,12 +16,16 @@ import kotlin.math.*
 /**
  * REAL Text Deletion & Bubble Reconstruction Engine powered by OpenCV 4.10.
  *
- * Strictly implements the user's exact specification:
- *  - Solid WHITE or SOLID BLACK bubbles -> crisp edge-matched solid mask fill (fast, clean, never touches borders).
- *  - Multi-color / GRADIENT / textured / SFX bubbles -> NO FLAT MASK!
- *    Builds a precise stroke-level mask (Lab ΔE from smooth local background + TopHat/BlackHat + adaptive cues
- *    + halo dilation) and performs REAL pixel removal & bubble reconstruction using dual-pass
- *    OpenCV Telea (Fast Marching) + Navier-Stokes inpainting blended seamlessly across the gradient!
+ * Fixed & hardened:
+ *  - Fixed critical BGR channel bug (previous Mat.ones() set only Blue=1, Green=0, Red=0!).
+ *    Now uses Scalar(1.0, 1.0, 1.0) so ALL 3 color channels blend cleanly with zero color shift.
+ *  - Accurate bubble background classifier using pixel ratio dominance:
+ *      * SOLID_WHITE: pure white/off-white bubbles -> crisp exact-white ink deletion mask
+ *        (never touches outer jagged/oval borders!).
+ *      * SOLID_BLACK: pure black/near-black bubbles -> crisp exact-black ink deletion mask.
+ *      * GRADIENT_OR_COMPLEX: truly multi-color / gradient / textured / art / SFX ->
+ *        NO flat mask! Precise stroke mask + dual-pass OpenCV Telea + Navier-Stokes
+ *        + bilateral smoothing so old letters vanish completely with seamless gradient restoration.
  */
 class BubbleInpainter {
 
@@ -35,7 +39,7 @@ class BubbleInpainter {
         val mutable = if (bitmap.isMutable) bitmap else bitmap.copy(Bitmap.Config.ARGB_8888, true)
 
         if (!SMangaApp.instance.openCvReady) {
-            Log.w("BubbleInpainter", "OpenCV not initialized; using Kotlin harmonic fallback")
+            Log.w("BubbleInpainter", "OpenCV not initialized; using Kotlin fallback")
             for (bubble in bubbles) {
                 classifyAndCleanFallback(mutable, bubble)
             }
@@ -73,66 +77,63 @@ class BubbleInpainter {
         inpaintRadius: Int,
         useRealInpainting: Boolean
     ) {
-        val pad = max(14, min(28, (min(bubble.width, bubble.height) * 0.18f).toInt()))
+        val pad = max(14, min(26, (min(bubble.width, bubble.height) * 0.16f).toInt()))
         val rx1 = (bubble.left - pad).coerceIn(0, imgW - 1)
         val ry1 = (bubble.top - pad).coerceIn(0, imgH - 1)
-        val rx2 = (bubble.right + pad).coerceIn(rx1 + 2, imgW)
-        val ry2 = (bubble.bottom + pad).coerceIn(ry1 + 2, imgH)
+        val rx2 = (bubble.right + pad).coerceIn(rx1 + 4, imgW)
+        val ry2 = (bubble.bottom + pad).coerceIn(ry1 + 4, imgH)
         val roiRect = Rect(rx1, ry1, rx2 - rx1, ry2 - ry1)
 
         val roiBgr = fullBgr.submat(roiRect)
         val roiLab = Mat()
         Imgproc.cvtColor(roiBgr, roiLab, Imgproc.COLOR_BGR2Lab)
 
-        // 1) Classify background homogeneity strictly from border ring + non-text surround
+        // 1) Classify background homogeneity robustly (immune to dark jagged bubble outlines!)
         val analysis = analyzeBubbleBackground(roiBgr, roiLab, bubble, rx1, ry1)
         bubble.bubbleType = analysis.type
-        bubble.backgroundColor = analysis.medianBgColor
+        bubble.backgroundColor = analysis.dominantBgColor
         bubble.textColor = analysis.dominantTextColor
 
-        // 2) Build precise stroke-level mask strictly inside OCR line boxes
+        // 2) Build precise stroke-level mask strictly covering ALL letters, italics, punctuation & halos
         val strokeMask = buildPreciseStrokeMask(roiBgr, roiLab, bubble, rx1, ry1, analysis)
 
         val nonZero = Core.countNonZero(strokeMask)
         if (nonZero > 0) {
             if (analysis.type == BubbleType.SOLID_WHITE || analysis.type == BubbleType.SOLID_BLACK || !useRealInpainting) {
-                // Fast, crisp solid fill mask ONLY for pure solid white/black bubbles
+                // Fast, spotless solid fill strictly over erased letter strokes!
                 val bgScalar = Scalar(
-                    Color.blue(analysis.medianBgColor).toDouble(),
-                    Color.green(analysis.medianBgColor).toDouble(),
-                    Color.red(analysis.medianBgColor).toDouble()
+                    Color.blue(analysis.dominantBgColor).toDouble(),
+                    Color.green(analysis.dominantBgColor).toDouble(),
+                    Color.red(analysis.dominantBgColor).toDouble()
                 )
                 roiBgr.setTo(bgScalar, strokeMask)
             } else {
                 // === REAL PIXEL DELETION & BUBBLE RECONSTRUCTION (NO FLAT MASK!) ===
-                val radius = inpaintRadius.coerceIn(3, 12).toDouble()
+                val radius = inpaintRadius.coerceIn(4, 12).toDouble()
 
-                // Pass 1: Fast Marching Method (Telea) restores smooth gradients & color flow
+                // Pass 1: Fast Marching Method (Telea) propagates surrounding gradient colors inward
                 val inpaintTelea = Mat()
                 Photo.inpaint(roiBgr, strokeMask, inpaintTelea, radius, Photo.INPAINT_TELEA)
 
-                // Pass 2: Navier-Stokes isophote continuation preserves curved lines & multi-color transitions
+                // Pass 2: Navier-Stokes isophote continuation smooths curved transitions
                 val inpaintNs = Mat()
                 Photo.inpaint(roiBgr, strokeMask, inpaintNs, radius + 2.0, Photo.INPAINT_NS)
 
-                // Blend 60% Telea + 40% NS for crisp, artifact-free reconstruction
+                // Blend 60% Telea + 40% NS
                 val blended = Mat()
                 Core.addWeighted(inpaintTelea, 0.60, inpaintNs, 0.40, 0.0, blended)
 
-                // Pass 3: Gentle edge-preserving bilateral smooth strictly on the reconstructed mask region
-                // so multi-color gradients show ZERO residual blotchiness or ghosting
+                // Pass 3: Gentle bilateral smoothing strictly inside the reconstructed region
                 val smoothed = Mat()
-                Imgproc.bilateralFilter(blended, smoothed, 7, 38.0, 38.0)
-
-                // Softly blend interior reconstructed pixels back into original untouched ROI
+                Imgproc.bilateralFilter(blended, smoothed, 7, 36.0, 36.0)
                 val innerBlend = Mat()
                 Core.addWeighted(blended, 0.45, smoothed, 0.55, 0.0, innerBlend)
 
-                // Apply subtle 1-pixel feather along mask boundary so transition is invisible
+                // 3-channel feathered alpha blend — ALL 3 channels (B, G, R) = 1.0 in onesMat!
                 val maskFloat = Mat()
                 strokeMask.convertTo(maskFloat, CvType.CV_32FC1, 1.0 / 255.0)
                 val maskFeather = Mat()
-                Imgproc.GaussianBlur(maskFloat, maskFeather, Size(3.0, 3.0), 0.8)
+                Imgproc.GaussianBlur(maskFloat, maskFeather, Size(3.0, 3.0), 0.7)
 
                 val origF = Mat()
                 val recF = Mat()
@@ -140,12 +141,12 @@ class BubbleInpainter {
                 innerBlend.convertTo(recF, CvType.CV_32FC3)
 
                 val alpha3 = Mat()
-                val alphaList = listOf(maskFeather, maskFeather, maskFeather)
-                Core.merge(alphaList, alpha3)
-                val onesMat = Mat.ones(alpha3.size(), alpha3.type())
+                Core.merge(listOf(maskFeather, maskFeather, maskFeather), alpha3)
+
+                // CRITICAL FIX: Scalar(1.0, 1.0, 1.0), NOT Mat.ones()!
+                val onesMat = Mat(alpha3.size(), CvType.CV_32FC3, Scalar(1.0, 1.0, 1.0))
                 val invAlpha3 = Mat()
                 Core.subtract(onesMat, alpha3, invAlpha3)
-                onesMat.release()
 
                 val partRec = Mat()
                 val partOrig = Mat()
@@ -156,11 +157,12 @@ class BubbleInpainter {
                 Core.add(partRec, partOrig, outF)
                 outF.convertTo(roiBgr, CvType.CV_8UC3)
 
-                // Release mats
+                // Release all intermediate mats
                 inpaintTelea.release(); inpaintNs.release(); blended.release()
                 smoothed.release(); innerBlend.release()
                 maskFloat.release(); maskFeather.release()
-                origF.release(); recF.release(); alpha3.release(); invAlpha3.release()
+                origF.release(); recF.release(); alpha3.release()
+                onesMat.release(); invAlpha3.release()
                 partRec.release(); partOrig.release(); outF.release()
             }
         }
@@ -172,12 +174,18 @@ class BubbleInpainter {
 
     private data class BgAnalysis(
         val type: BubbleType,
-        val medianBgColor: Int,
+        val dominantBgColor: Int,
         val dominantTextColor: Int,
-        val bgLab: DoubleArray,
-        val labStdTotal: Double
+        val bgLab: DoubleArray
     )
 
+    /**
+     * Classifies pure SOLID_WHITE vs pure SOLID_BLACK vs GRADIENT_OR_COMPLEX
+     * using pixel ratio dominance inside the bubble interior + immediate surround.
+     *
+     * This is completely immune to jagged black comic bubble outlines that used to
+     * inflate stdDev and wrongly classify every pure white speech bubble as gradient!
+     */
     private fun analyzeBubbleBackground(
         roiBgr: Mat,
         roiLab: Mat,
@@ -188,144 +196,148 @@ class BubbleInpainter {
         val h = roiBgr.rows()
         val w = roiBgr.cols()
 
-        // Create exclusion mask covering inner text line boxes
-        val textZone = Mat.zeros(h, w, CvType.CV_8UC1)
-        for (line in bubble.lines) {
-            val lx1 = (line.left - rx1 - 2).coerceIn(0, w - 1)
-            val ly1 = (line.top - ry1 - 2).coerceIn(0, h - 1)
-            val lx2 = (line.right - rx1 + 2).coerceIn(lx1 + 1, w)
-            val ly2 = (line.bottom - ry1 + 2).coerceIn(ly1 + 1, h)
-            Imgproc.rectangle(
-                textZone,
-                Point(lx1.toDouble(), ly1.toDouble()),
-                Point(lx2.toDouble(), ly2.toDouble()),
-                Scalar(255.0),
-                -1
-            )
-        }
+        // Inner bubble bounds (tightly around the text lines, avoiding far outer jagged border)
+        val bx1 = (bubble.left - rx1 - 6).coerceIn(0, w - 1)
+        val by1 = (bubble.top - ry1 - 6).coerceIn(0, h - 1)
+        val bx2 = (bubble.right - rx1 + 6).coerceIn(bx1 + 1, w)
+        val by2 = (bubble.bottom - ry1 + 6).coerceIn(by1 + 1, h)
 
-        // Sample border ring + gaps around lines (background candidates)
-        val bgSamplesL = ArrayList<Double>()
-        val bgSamplesA = ArrayList<Double>()
-        val bgSamplesB = ArrayList<Double>()
-        val bgR = ArrayList<Int>()
-        val bgG = ArrayList<Int>()
-        val bgB = ArrayList<Int>()
+        var nearWhiteCount = 0
+        var nearBlackCount = 0
+        var coloredCount = 0
+        var totalSamples = 0
 
-        val step = max(1, (w * h) / 4500)
-        var counter = 0
-        val borderBand = max(3, min(8, min(w, h) / 10))
-        val labBuf = ByteArray(3)
+        val whiteR = ArrayList<Int>()
+        val whiteG = ArrayList<Int>()
+        val whiteB = ArrayList<Int>()
+        val blackR = ArrayList<Int>()
+        val blackG = ArrayList<Int>()
+        val blackB = ArrayList<Int>()
+        val allR = ArrayList<Int>()
+        val allG = ArrayList<Int>()
+        val allB = ArrayList<Int>()
+        val bgLabL = ArrayList<Double>()
+        val bgLabA = ArrayList<Double>()
+        val bgLabB = ArrayList<Double>()
+
         val bgrBuf = ByteArray(3)
+        val labBuf = ByteArray(3)
+        val step = max(1, ((bx2 - bx1) * (by2 - by1)) / 2400)
+        var counter = 0
 
-        for (y in 0 until h) {
-            val onBorder = y < borderBand || y >= h - borderBand
-            for (x in 0 until w) {
-                val isBgCandidate = onBorder || x < borderBand || x >= w - borderBand || textZone.get(y, x)[0] < 128.0
-                if (!isBgCandidate) continue
+        for (y in by1 until by2) {
+            for (x in bx1 until bx2) {
                 if (counter++ % step != 0) continue
-
-                roiLab.get(y, x, labBuf)
                 roiBgr.get(y, x, bgrBuf)
-                bgSamplesL.add((labBuf[0].toInt() and 0xFF).toDouble())
-                bgSamplesA.add((labBuf[1].toInt() and 0xFF).toDouble())
-                bgSamplesB.add((labBuf[2].toInt() and 0xFF).toDouble())
-                bgB.add(bgrBuf[0].toInt() and 0xFF)
-                bgG.add(bgrBuf[1].toInt() and 0xFF)
-                bgR.add(bgrBuf[2].toInt() and 0xFF)
+                val b = bgrBuf[0].toInt() and 0xFF
+                val g = bgrBuf[1].toInt() and 0xFF
+                val r = bgrBuf[2].toInt() and 0xFF
+                val maxC = max(r, max(g, b))
+                val minC = min(r, min(g, b))
+                val chroma = maxC - minC
+
+                totalSamples++
+                allR.add(r); allG.add(g); allB.add(b)
+                roiLab.get(y, x, labBuf)
+                bgLabL.add((labBuf[0].toInt() and 0xFF).toDouble())
+                bgLabA.add((labBuf[1].toInt() and 0xFF).toDouble())
+                bgLabB.add((labBuf[2].toInt() and 0xFF).toDouble())
+
+                when {
+                    r >= 220 && g >= 220 && b >= 220 && chroma <= 24 -> {
+                        nearWhiteCount++
+                        whiteR.add(r); whiteG.add(g); whiteB.add(b)
+                    }
+                    r <= 40 && g <= 40 && b <= 40 && chroma <= 24 -> {
+                        nearBlackCount++
+                        blackR.add(r); blackG.add(g); blackB.add(b)
+                    }
+                    chroma > 28 -> {
+                        coloredCount++
+                    }
+                }
             }
         }
 
-        if (bgSamplesL.size < 16) {
-            // Fallback to pure white if degenerate box
-            textZone.release()
+        if (totalSamples < 16) {
             return BgAnalysis(
                 type = BubbleType.SOLID_WHITE,
-                medianBgColor = Color.WHITE,
-                dominantTextColor = Color.rgb(18, 18, 20),
-                bgLab = doubleArrayOf(255.0, 128.0, 128.0),
-                labStdTotal = 0.0
+                dominantBgColor = Color.WHITE,
+                dominantTextColor = Color.rgb(16, 16, 20),
+                bgLab = doubleArrayOf(255.0, 128.0, 128.0)
             )
         }
 
-        val medL = median(bgSamplesL)
-        val medA = median(bgSamplesA)
-        val medB = median(bgSamplesB)
-        val medR = medianInt(bgR)
-        val medG = medianInt(bgG)
-        val medBlue = medianInt(bgB)
+        val whiteRatio = nearWhiteCount.toFloat() / totalSamples
+        val blackRatio = nearBlackCount.toFloat() / totalSamples
+        val coloredRatio = coloredCount.toFloat() / totalSamples
 
-        val stdL = stdDev(bgSamplesL, medL)
-        val stdA = stdDev(bgSamplesA, medA)
-        val stdB = stdDev(bgSamplesB, medB)
-        val labStdTotal = sqrt(stdL * stdL + stdA * stdA + stdB * stdB)
-
-        // Check p90 - p10 brightness range (detects gradients that have modest std but clear shift!)
-        val sortedL = bgSamplesL.sorted()
-        val p10 = sortedL[(sortedL.size * 0.10).toInt().coerceIn(0, sortedL.size - 1)]
-        val p90 = sortedL[(sortedL.size * 0.90).toInt().coerceIn(0, sortedL.size - 1)]
-        val brightnessSpread = p90 - p10
-
-        val chroma = hypot(medA - 128.0, medB - 128.0)
-
-        // Strict classification: ONLY pure solid white or pure solid black get flat mask!
-        // Any tint, multi-color, gradient, texture, or art background gets REAL OpenCV inpainting!
-        val isPureWhite = medL >= 232.0 && chroma <= 11.0 && labStdTotal <= 9.5 && brightnessSpread <= 20.0
-        val isPureBlack = medL <= 34.0 && chroma <= 11.0 && labStdTotal <= 9.5 && brightnessSpread <= 20.0
-
-        val bubbleType = when {
-            isPureWhite -> BubbleType.SOLID_WHITE
-            isPureBlack -> BubbleType.SOLID_BLACK
+        // Decision:
+        // Note: Black text inside a pure white speech bubble covers ~10%-28% of the box;
+        // the remaining ~60%-88% is pure near-white! Opposite for black bubbles.
+        val type = when {
+            whiteRatio >= 0.45f && coloredRatio <= 0.14f -> BubbleType.SOLID_WHITE
+            blackRatio >= 0.45f && coloredRatio <= 0.14f && whiteRatio < 0.28f -> BubbleType.SOLID_BLACK
             else -> BubbleType.GRADIENT_OR_COMPLEX
         }
 
-        // Sample dominant text ink color inside text boxes (strongest ΔE pixels from bgLab)
-        val inkColor = sampleTextInkColor(roiBgr, roiLab, textZone, medL, medA, medB, bubbleType)
-        textZone.release()
+        val dominantBgColor = when (type) {
+            BubbleType.SOLID_WHITE -> Color.rgb(medianInt(whiteR), medianInt(whiteG), medianInt(whiteB))
+            BubbleType.SOLID_BLACK -> Color.rgb(medianInt(blackR), medianInt(blackG), medianInt(blackB))
+            BubbleType.GRADIENT_OR_COMPLEX -> Color.rgb(medianInt(allR), medianInt(allG), medianInt(allB))
+        }
+
+        val bgLab = when (type) {
+            BubbleType.SOLID_WHITE -> rgbToOpenCvLab(dominantBgColor)
+            BubbleType.SOLID_BLACK -> rgbToOpenCvLab(dominantBgColor)
+            BubbleType.GRADIENT_OR_COMPLEX -> doubleArrayOf(median(bgLabL), median(bgLabA), median(bgLabB))
+        }
+
+        val inkColor = sampleTextInkColor(roiBgr, roiLab, bx1, by1, bx2, by2, bgLab, type)
 
         return BgAnalysis(
-            type = bubbleType,
-            medianBgColor = Color.rgb(medR, medG, medBlue),
+            type = type,
+            dominantBgColor = dominantBgColor,
             dominantTextColor = inkColor,
-            bgLab = doubleArrayOf(medL, medA, medB),
-            labStdTotal = labStdTotal
+            bgLab = bgLab
         )
     }
 
     private fun sampleTextInkColor(
         roiBgr: Mat,
         roiLab: Mat,
-        textZone: Mat,
-        bgL: Double,
-        bgA: Double,
-        bgB: Double,
+        bx1: Int,
+        by1: Int,
+        bx2: Int,
+        by2: Int,
+        bgLab: DoubleArray,
         type: BubbleType
     ): Int {
-        val h = roiBgr.rows()
-        val w = roiBgr.cols()
+        if (type == BubbleType.SOLID_WHITE) return Color.rgb(16, 16, 20)
+        if (type == BubbleType.SOLID_BLACK) return Color.WHITE
+
         data class Px(val dist: Double, val r: Int, val g: Int, val b: Int)
         val candidates = ArrayList<Px>()
         val labBuf = ByteArray(3)
         val bgrBuf = ByteArray(3)
-        val stride = max(1, (w * h) / 3000)
+        val stride = max(1, ((bx2 - bx1) * (by2 - by1)) / 1800)
         var c = 0
-        for (y in 0 until h) {
-            for (x in 0 until w) {
-                if (textZone.get(y, x)[0] < 128.0) continue
+        for (y in by1 until by2) {
+            for (x in bx1 until bx2) {
                 if (c++ % stride != 0) continue
                 roiLab.get(y, x, labBuf)
                 val l = (labBuf[0].toInt() and 0xFF).toDouble()
                 val a = (labBuf[1].toInt() and 0xFF).toDouble()
                 val b = (labBuf[2].toInt() and 0xFF).toDouble()
-                val d = sqrt((l - bgL).pow(2) + (a - bgA).pow(2) + (b - bgB).pow(2))
-                if (d > 40.0) {
+                val d = sqrt((l - bgLab[0]).pow(2) + (a - bgLab[1]).pow(2) + (b - bgLab[2]).pow(2))
+                if (d > 48.0) {
                     roiBgr.get(y, x, bgrBuf)
                     candidates.add(Px(d, bgrBuf[2].toInt() and 0xFF, bgrBuf[1].toInt() and 0xFF, bgrBuf[0].toInt() and 0xFF))
                 }
             }
         }
         if (candidates.size < 8) {
-            return if (type == BubbleType.SOLID_BLACK || bgL < 128.0) Color.WHITE else Color.rgb(18, 18, 22)
+            return if (bgLab[0] < 128.0) Color.WHITE else Color.rgb(16, 16, 20)
         }
         candidates.sortByDescending { it.dist }
         val top = candidates.take(max(8, candidates.size / 3))
@@ -337,9 +349,8 @@ class BubbleInpainter {
     }
 
     /**
-     * Multi-cue stroke-level text mask inside OCR line boxes:
-     * Combines Lab ΔE vs local smooth background estimate (handles gradients!),
-     * TopHat (light text) + BlackHat (dark text), and adaptive thresholding.
+     * Builds a comprehensive stroke-level text mask inside OCR line boxes
+     * so ZERO pixel of old English/Korean/Japanese text or anti-aliased outline survives!
      */
     private fun buildPreciseStrokeMask(
         roiBgr: Mat,
@@ -352,11 +363,11 @@ class BubbleInpainter {
         val h = roiBgr.rows()
         val w = roiBgr.cols()
 
-        // Constraint region: slightly padded OCR line polygons (never erases distant bubble outline!)
         val allowedMask = Mat.zeros(h, w, CvType.CV_8UC1)
-        val linePad = if (analysis.type == BubbleType.GRADIENT_OR_COMPLEX) 5 else 4
+        val linePad = if (analysis.type == BubbleType.GRADIENT_OR_COMPLEX) 6 else 5
         for (line: LineBox in bubble.lines) {
             if (line.polygon.size >= 3) {
+                val polyMask = Mat.zeros(h, w, CvType.CV_8UC1)
                 val pts = line.polygon.map { (px, py) ->
                     Point(
                         (px - rx1).toDouble().coerceIn(0.0, (w - 1).toDouble()),
@@ -364,14 +375,13 @@ class BubbleInpainter {
                     )
                 }
                 val mop = MatOfPoint(*pts.toTypedArray())
-                Imgproc.fillPoly(allowedMask, listOf(mop), Scalar(255.0))
+                Imgproc.fillPoly(polyMask, listOf(mop), Scalar(255.0))
                 mop.release()
-                // Mildly expand polygon to capture italic descenders & colored outlines
-                val expandK = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(linePad * 2.0 + 1, linePad * 2.0 + 1))
-                val temp = Mat()
-                Imgproc.dilate(allowedMask, temp, expandK)
-                temp.copyTo(allowedMask)
-                expandK.release(); temp.release()
+                val k = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(linePad * 2.0 + 1, linePad * 2.0 + 1))
+                val expanded = Mat()
+                Imgproc.dilate(polyMask, expanded, k)
+                Core.bitwise_or(allowedMask, expanded, allowedMask)
+                k.release(); expanded.release(); polyMask.release()
             } else {
                 val lx1 = (line.left - rx1 - linePad).coerceIn(0, w - 1)
                 val ly1 = (line.top - ry1 - linePad).coerceIn(0, h - 1)
@@ -389,30 +399,19 @@ class BubbleInpainter {
 
         val gray = Mat()
         Imgproc.cvtColor(roiBgr, gray, Imgproc.COLOR_BGR2GRAY)
-
         val rawMask = Mat.zeros(h, w, CvType.CV_8UC1)
 
-        if (analysis.type == BubbleType.SOLID_WHITE || analysis.type == BubbleType.SOLID_BLACK) {
-            // Compute exact Lab distance from solid bubble color
-            val labDiff = Mat()
-            val bgScalar = Scalar(analysis.bgLab[0], analysis.bgLab[1], analysis.bgLab[2])
-            val bgMat = Mat(roiLab.size(), roiLab.type(), bgScalar)
-            Core.absdiff(roiLab, bgMat, labDiff)
-            val ch = ArrayList<Mat>(3)
-            Core.split(labDiff, ch)
-            val dist = Mat()
-            // Weighted Euclidean approximation
-            Core.addWeighted(ch[0], 1.0, ch[1], 0.9, 0.0, dist)
-            Core.addWeighted(dist, 1.0, ch[2], 0.9, 0.0, dist)
-            Imgproc.threshold(dist, rawMask, 24.0, 255.0, Imgproc.THRESH_BINARY)
-            bgMat.release(); labDiff.release(); dist.release(); ch.forEach { it.release() }
+        if (analysis.type == BubbleType.SOLID_WHITE) {
+            // Erase EVERY pixel darker than off-white (catches black ink + gray anti-aliasing + shadows!)
+            Imgproc.threshold(gray, rawMask, 224.0, 255.0, Imgproc.THRESH_BINARY_INV)
+        } else if (analysis.type == BubbleType.SOLID_BLACK) {
+            // Erase EVERY pixel brighter than near-black (catches white ink + gray anti-aliasing!)
+            Imgproc.threshold(gray, rawMask, 46.0, 255.0, Imgproc.THRESH_BINARY)
         } else {
-            // === GRADIENT / MULTI-COLOR STROKE EXTRACTION ===
-            // 1. Estimate smooth local background with large median + Gaussian blur
-            //    This tracks multi-color gradients accurately without catching the text letters!
-            val bgEst = Mat()
+            // === GRADIENT / MULTI-COLOR REAL TEXT MASK ===
             val kSize = (min(w, h) / 4).coerceIn(15, 35)
             val oddK = if (kSize % 2 == 0) kSize + 1 else kSize
+            val bgEst = Mat()
             Imgproc.medianBlur(roiLab, bgEst, oddK)
             Imgproc.GaussianBlur(bgEst, bgEst, Size(15.0, 15.0), 0.0)
 
@@ -421,14 +420,14 @@ class BubbleInpainter {
             val ch = ArrayList<Mat>(3)
             Core.split(diff, ch)
             val deltaE = Mat()
-            Core.addWeighted(ch[0], 1.0, ch[1], 1.15, 0.0, deltaE)
-            Core.addWeighted(deltaE, 1.0, ch[2], 1.15, 0.0, deltaE)
+            Core.addWeighted(ch[0], 1.0, ch[1], 1.2, 0.0, deltaE)
+            Core.addWeighted(deltaE, 1.0, ch[2], 1.2, 0.0, deltaE)
 
             val deltaMask = Mat()
-            Imgproc.threshold(deltaE, deltaMask, 26.0, 255.0, Imgproc.THRESH_BINARY)
+            Imgproc.threshold(deltaE, deltaMask, 18.0, 255.0, Imgproc.THRESH_BINARY)
 
-            // 2. Morphological Top-Hat (bright strokes on dark gradient) & Black-Hat (dark strokes on light gradient)
-            val morphK = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(15.0, 15.0))
+            // TopHat (bright text) + BlackHat (dark text) catch thin/italic/broken strokes
+            val morphK = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(17.0, 17.0))
             val topHat = Mat()
             val blackHat = Mat()
             Imgproc.morphologyEx(gray, topHat, Imgproc.MORPH_TOPHAT, morphK)
@@ -436,8 +435,8 @@ class BubbleInpainter {
 
             val topMask = Mat()
             val blackMask = Mat()
-            Imgproc.threshold(topHat, topMask, 32.0, 255.0, Imgproc.THRESH_BINARY)
-            Imgproc.threshold(blackHat, blackMask, 32.0, 255.0, Imgproc.THRESH_BINARY)
+            Imgproc.threshold(topHat, topMask, 22.0, 255.0, Imgproc.THRESH_BINARY)
+            Imgproc.threshold(blackHat, blackMask, 22.0, 255.0, Imgproc.THRESH_BINARY)
 
             Core.bitwise_or(deltaMask, topMask, rawMask)
             Core.bitwise_or(rawMask, blackMask, rawMask)
@@ -448,34 +447,47 @@ class BubbleInpainter {
             ch.forEach { it.release() }
         }
 
-        // Restrict strictly to allowed OCR line zones
+        // Restrict strictly inside OCR line boxes
         val constrained = Mat()
         Core.bitwise_and(rawMask, allowedMask, constrained)
 
-        // Dilate slightly to swallow anti-aliased halos, colored strokes & shadows around letters
-        val dilateSize = if (analysis.type == BubbleType.GRADIENT_OR_COMPLEX) 7.0 else 5.0
-        val dilateKernel = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(dilateSize, dilateSize))
+        // Dilate slightly to swallow anti-aliased halos, colored strokes & shadows
+        val dilateSz = if (analysis.type == BubbleType.GRADIENT_OR_COMPLEX) 7.0 else 5.0
+        val dilateK = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(dilateSz, dilateSz))
         val dilated = Mat()
-        Imgproc.dilate(constrained, dilated, dilateKernel)
+        Imgproc.dilate(constrained, dilated, dilateK)
 
         // Close tiny interior holes inside hollow/broken letters
-        val closeKernel = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(5.0, 5.0))
+        val closeK = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(5.0, 5.0))
         val closed = Mat()
-        Imgproc.morphologyEx(dilated, closed, Imgproc.MORPH_CLOSE, closeKernel)
+        Imgproc.morphologyEx(dilated, closed, Imgproc.MORPH_CLOSE, closeK)
 
-        // Keep strictly inside slightly expanded allowed zone
-        val outerSafety = Mat()
+        // Clamp strictly within slightly expanded allowedMask so bubble border is never harmed
+        val safetyMask = Mat()
         val safetyK = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(5.0, 5.0))
-        Imgproc.dilate(allowedMask, outerSafety, safetyK)
-        Core.bitwise_and(closed, outerSafety, closed)
+        Imgproc.dilate(allowedMask, safetyMask, safetyK)
+        Core.bitwise_and(closed, safetyMask, closed)
 
         gray.release(); rawMask.release(); allowedMask.release()
-        constrained.release(); dilateKernel.release(); dilated.release()
-        closeKernel.release(); safetyK.release(); outerSafety.release()
+        constrained.release(); dilateK.release(); dilated.release()
+        closeK.release(); safetyK.release(); safetyMask.release()
         return closed
     }
 
-    /** Fallback if native OpenCV fails to load on an exotic ABI */
+    private fun rgbToOpenCvLab(color: Int): DoubleArray {
+        val m = Mat(1, 1, CvType.CV_8UC3, Scalar(Color.blue(color).toDouble(), Color.green(color).toDouble(), Color.red(color).toDouble()))
+        val lab = Mat()
+        Imgproc.cvtColor(m, lab, Imgproc.COLOR_BGR2Lab)
+        val b = ByteArray(3)
+        lab.get(0, 0, b)
+        m.release(); lab.release()
+        return doubleArrayOf(
+            (b[0].toInt() and 0xFF).toDouble(),
+            (b[1].toInt() and 0xFF).toDouble(),
+            (b[2].toInt() and 0xFF).toDouble()
+        )
+    }
+
     private fun classifyAndCleanFallback(bitmap: Bitmap, bubble: DetectedBubble) {
         val w = bitmap.width
         val h = bitmap.height
@@ -483,35 +495,22 @@ class BubbleInpainter {
         val y1 = bubble.top.coerceIn(0, h - 1)
         val x2 = bubble.right.coerceIn(x1 + 1, w)
         val y2 = bubble.bottom.coerceIn(y1 + 1, h)
-        val borderColors = mutableListOf<Int>()
-        for (x in x1 until x2 step max(1, (x2 - x1) / 20)) {
-            borderColors.add(bitmap.getPixel(x, max(0, y1 - 3)))
-            borderColors.add(bitmap.getPixel(x, min(h - 1, y2 + 3)))
+        var whiteCount = 0; var blackCount = 0; var total = 0
+        for (y in y1 until y2 step max(1, (y2 - y1) / 16)) {
+            for (x in x1 until x2 step max(1, (x2 - x1) / 16)) {
+                val p = bitmap.getPixel(x, y)
+                val avg = (Color.red(p) + Color.green(p) + Color.blue(p)) / 3
+                total++
+                if (avg > 215) whiteCount++ else if (avg < 40) blackCount++
+            }
         }
-        val medR = medianInt(borderColors.map { Color.red(it) })
-        val medG = medianInt(borderColors.map { Color.green(it) })
-        val medB = medianInt(borderColors.map { Color.blue(it) })
-        val avg = (medR + medG + medB) / 3
-        bubble.backgroundColor = Color.rgb(medR, medG, medB)
-        bubble.bubbleType = if (avg > 210) BubbleType.SOLID_WHITE else BubbleType.SOLID_BLACK
-        bubble.textColor = if (avg > 128) Color.rgb(18, 18, 22) else Color.WHITE
-
-        // Simple bilinear border-color fill interpolation (handles basic gradients)
+        val bg = if (whiteCount >= blackCount) Color.WHITE else Color.rgb(12, 12, 14)
+        bubble.backgroundColor = bg
+        bubble.bubbleType = if (whiteCount >= blackCount) BubbleType.SOLID_WHITE else BubbleType.SOLID_BLACK
+        bubble.textColor = if (whiteCount >= blackCount) Color.rgb(16, 16, 20) else Color.WHITE
         for (y in y1 until y2) {
-            val ty = (y - y1).toFloat() / (y2 - y1).coerceAtLeast(1)
-            val leftCol = bitmap.getPixel(max(0, x1 - 2), y)
-            val rightCol = bitmap.getPixel(min(w - 1, x2 + 2), y)
             for (x in x1 until x2) {
-                val tx = (x - x1).toFloat() / (x2 - x1).coerceAtLeast(1)
-                val topCol = bitmap.getPixel(x, max(0, y1 - 2))
-                val botCol = bitmap.getPixel(x, min(h - 1, y2 + 2))
-                val r = ((Color.red(leftCol) * (1 - tx) + Color.red(rightCol) * tx) * 0.5f +
-                    (Color.red(topCol) * (1 - ty) + Color.red(botCol) * ty) * 0.5f).toInt()
-                val g = ((Color.green(leftCol) * (1 - tx) + Color.green(rightCol) * tx) * 0.5f +
-                    (Color.green(topCol) * (1 - ty) + Color.green(botCol) * ty) * 0.5f).toInt()
-                val b = ((Color.blue(leftCol) * (1 - tx) + Color.blue(rightCol) * tx) * 0.5f +
-                    (Color.blue(topCol) * (1 - ty) + Color.blue(botCol) * ty) * 0.5f).toInt()
-                bitmap.setPixel(x, y, Color.rgb(r, g, b))
+                bitmap.setPixel(x, y, bg)
             }
         }
     }
@@ -528,11 +527,5 @@ class BubbleInpainter {
         val s = values.sorted()
         val m = s.size / 2
         return if (s.size % 2 == 0) (s[m - 1] + s[m]) / 2 else s[m]
-    }
-
-    private fun stdDev(values: List<Double>, mean: Double): Double {
-        if (values.size <= 1) return 0.0
-        val v = values.sumOf { (it - mean) * (it - mean) } / values.size
-        return sqrt(v)
     }
 }

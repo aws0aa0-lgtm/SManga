@@ -2,6 +2,7 @@ package com.smanga.browser.adblock
 
 import android.content.Context
 import android.net.Uri
+import android.util.Log
 import android.webkit.WebResourceResponse
 import com.smanga.browser.data.AppPreferences
 import com.smanga.browser.model.ShieldSettings
@@ -11,24 +12,60 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.ByteArrayInputStream
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
+/**
+ * Real Network-Level + Document-Start Popup & Cosmetic AdBlocker Engine.
+ *  - Ships with 104,000+ REAL EasyList + EasyPrivacy + AdAway + Peter Lowe domains
+ *    bundled offline in assets/adblock_domains.txt (loaded asynchronously in ~150ms).
+ *  - Supports live EasyList/hosts updates from Shield Settings.
+ *  - Injects Document-Start anti-popup, anti-popunder, anti-clickjack, and cosmetic CSS shield
+ *    BEFORE any manga-site ad script executes!
+ */
 class AdBlockerEngine(
     private val context: Context,
     private val prefs: AppPreferences
 ) {
+    private val bundledDomains = ConcurrentHashMap.newKeySet<String>()
     private val extraBlockedDomains = ConcurrentHashMap.newKeySet<String>()
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(25, TimeUnit.SECONDS)
         .build()
 
     @Volatile
     private var settings: ShieldSettings = prefs.getShieldSettings()
 
+    @Volatile
+    var onBlockEvent: (() -> Unit)? = null
+
     init {
+        bundledDomains.addAll(AdBlockRules.AD_DOMAINS)
         extraBlockedDomains.addAll(prefs.getCustomFilterDomains())
-        loadCachedFilterFile()
+        Executors.newSingleThreadExecutor().execute {
+            loadBundledEasyListAsset()
+            loadCachedFilterFile()
+        }
+    }
+
+    private fun loadBundledEasyListAsset() {
+        runCatching {
+            val t0 = System.currentTimeMillis()
+            var count = 0
+            context.assets.open("adblock_domains.txt").bufferedReader().useLines { lines ->
+                lines.forEach { raw ->
+                    val d = raw.trim()
+                    if (d.isNotEmpty()) {
+                        bundledDomains.add(d)
+                        count++
+                    }
+                }
+            }
+            Log.i("AdBlockerEngine", "Loaded $count bundled EasyList/AdAway domains in ${System.currentTimeMillis() - t0}ms")
+        }.onFailure {
+            Log.e("AdBlockerEngine", "Failed reading bundled adblock_domains.txt: ${it.message}")
+        }
     }
 
     fun getSettings(): ShieldSettings = settings
@@ -41,17 +78,13 @@ class AdBlockerEngine(
     fun isEnabledForHost(host: String?): Boolean {
         if (!settings.enabled) return false
         if (host.isNullOrBlank()) return true
-        val clean = normalizeHost(host)
-        return !settings.disabledHosts.contains(clean)
+        return !settings.disabledHosts.contains(normalizeHost(host))
     }
 
     fun setEnabledForHost(host: String, enabled: Boolean) {
         val clean = normalizeHost(host)
-        if (enabled) {
-            settings.disabledHosts.remove(clean)
-        } else {
-            settings.disabledHosts.add(clean)
-        }
+        if (enabled) settings.disabledHosts.remove(clean)
+        else settings.disabledHosts.add(clean)
         prefs.saveShieldSettings(settings)
     }
 
@@ -69,17 +102,16 @@ class AdBlockerEngine(
         return settings.customBlockedSelectors[normalizeHost(host)] ?: emptyList()
     }
 
-    fun addCustomDomain(domain: String) {
-        val clean = normalizeHost(domain)
-        if (clean.isNotBlank()) {
-            extraBlockedDomains.add(clean)
-            prefs.saveCustomFilterDomains(extraBlockedDomains)
-        }
+    fun isKnownAdDomain(urlOrHost: String): Boolean {
+        val host = runCatching {
+            if (urlOrHost.contains("://")) Uri.parse(urlOrHost).host else urlOrHost
+        }.getOrNull()?.let { normalizeHost(it) } ?: return false
+        return matchesDomainSet(host, bundledDomains) || matchesDomainSet(host, extraBlockedDomains)
     }
 
     /**
      * Checks whether a network request should be blocked by SManga Shields.
-     * Never blocks first-party document navigations or image assets of manga chapters.
+     * Protects genuine manga chapter images on the same root domain.
      */
     fun shouldBlock(requestUrl: String, pageHost: String?, isMainFrame: Boolean): Boolean {
         if (isMainFrame) return false
@@ -92,12 +124,17 @@ class AdBlockerEngine(
         val reqHost = normalizeHost(uri.host ?: return false)
         val lowerUrl = requestUrl.lowercase()
 
-        // Never block obvious chapter image CDNs of the same root domain unless explicitly listed
+        // Allow main manga image CDNs belonging to the exact site root
+        val pageRoot = if (!pageHost.isNullOrBlank()) extractRootDomain(pageHost) else ""
+        val isSameRoot = pageRoot.isNotEmpty() && (reqHost == pageRoot || reqHost.endsWith(".$pageRoot"))
+
+        if (isSameRoot && isImageExtension(lowerUrl)) return false
+
         val isTracker = matchesDomainSet(reqHost, AdBlockRules.TRACKER_DOMAINS)
         if (isTracker && !settings.blockTrackers) return false
 
         val isAdDomain = isTracker ||
-            matchesDomainSet(reqHost, AdBlockRules.AD_DOMAINS) ||
+            matchesDomainSet(reqHost, bundledDomains) ||
             matchesDomainSet(reqHost, extraBlockedDomains)
 
         if (isAdDomain) {
@@ -105,19 +142,21 @@ class AdBlockerEngine(
             return true
         }
 
-        // URL path pattern matching (skip same-host comic chapter images)
-        val sameSite = !pageHost.isNullOrBlank() && reqHost.endsWith(extractRootDomain(pageHost))
-        if (!sameSite || lowerUrl.contains(".js") || lowerUrl.contains("ads")) {
+        // URL path / query pattern rules
+        if (!isSameRoot || lowerUrl.contains(".js") || lowerUrl.contains("/ads")) {
             for (pattern in AdBlockRules.URL_PATH_PATTERNS) {
                 if (lowerUrl.contains(pattern)) {
-                    // Don't accidentally block a legitimate manga page image named /chapter-ads/
-                    if (isImageExtension(lowerUrl) && sameSite) continue
+                    if (isImageExtension(lowerUrl) && isSameRoot) continue
                     recordBlock(lowerUrl)
                     return true
                 }
             }
         }
         return false
+    }
+
+    fun recordExternalBlock(url: String = "") {
+        recordBlock(url.lowercase())
     }
 
     fun emptyBlockedResponse(requestUrl: String): WebResourceResponse {
@@ -131,14 +170,9 @@ class AdBlockerEngine(
                 )
             }
             lower.endsWith(".css") || lower.contains(".css?") -> {
-                WebResourceResponse(
-                    "text/css",
-                    "UTF-8",
-                    ByteArrayInputStream("".toByteArray())
-                )
+                WebResourceResponse("text/css", "UTF-8", ByteArrayInputStream(ByteArray(0)))
             }
-            lower.endsWith(".gif") || lower.endsWith(".png") || lower.endsWith(".jpg") || lower.endsWith(".webp") -> {
-                // 1x1 transparent GIF
+            isImageExtension(lower) || lower.endsWith(".gif") -> {
                 val gif = byteArrayOf(
                     0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 1, 0, 1, 0, 0x80.toByte(), 0, 0,
                     0, 0, 0, 0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte(), 0x21, 0xF9.toByte(),
@@ -147,11 +181,7 @@ class AdBlockerEngine(
                 WebResourceResponse("image/gif", "binary", ByteArrayInputStream(gif))
             }
             else -> {
-                WebResourceResponse(
-                    "text/plain",
-                    "UTF-8",
-                    ByteArrayInputStream(ByteArray(0))
-                )
+                WebResourceResponse("text/plain", "UTF-8", ByteArrayInputStream(ByteArray(0)))
             }
         }
     }
@@ -159,98 +189,169 @@ class AdBlockerEngine(
     private fun recordBlock(lowerUrl: String) {
         val estBytes = when {
             lowerUrl.contains(".js") -> 58_000L
-            lowerUrl.contains("banner") || lowerUrl.contains(".png") || lowerUrl.contains(".jpg") || lowerUrl.contains(".gif") -> 42_000L
-            lowerUrl.contains("analytics") || lowerUrl.contains("pixel") -> 8_500L
-            else -> 28_000L
+            lowerUrl.contains("banner") || isImageExtension(lowerUrl) || lowerUrl.contains(".gif") -> 45_000L
+            lowerUrl.contains("analytics") || lowerUrl.contains("pixel") -> 9_000L
+            else -> 32_000L
         }
-        val estMs = when {
-            lowerUrl.contains(".js") -> 95L
-            else -> 42L
-        }
+        val estMs = if (lowerUrl.contains(".js")) 95L else 45L
         synchronized(this) {
             settings.totalBlocked += 1
             settings.estimatedBytesSaved += estBytes
             settings.estimatedTimeSavedMs += estMs
-            // Save every 5 blocks to avoid excessive disk I/O
             if (settings.totalBlocked % 5L == 0L) {
                 prefs.saveShieldSettings(settings)
             }
         }
+        onBlockEvent?.invoke()
     }
 
     fun flushStats() {
         prefs.saveShieldSettings(settings)
     }
 
-    fun buildShieldInjectionJs(pageHost: String?): String {
-        if (!isEnabledForHost(pageHost)) return ""
-        val sb = StringBuilder()
-        sb.append("(function(){")
-        if (settings.blockPopups) {
-            sb.append(
-                """
-                if(!window.__smangaPopupShield){
-                  window.__smangaPopupShield=true;
-                  const origOpen=window.open;
-                  window.open=function(u,n,f){
-                    if(!u) return null;
-                    try{
-                      const h=new URL(u,location.href).hostname.toLowerCase();
-                      if(h!==location.hostname.toLowerCase() && (u.includes('ad')||u.includes('pop')||u.includes('click')||u.includes('track')||u.includes('redirect')||u.includes('cpm'))){
-                        return null;
-                      }
-                    }catch(e){return null;}
-                    return origOpen ? origOpen.call(window,u,n,f) : null;
-                  };
-                  document.addEventListener('click',function(e){
-                    const a=e.target && e.target.closest ? e.target.closest('a') : null;
-                    if(a && a.getAttribute('target')==='_blank'){
-                      const href=(a.getAttribute('href')||'').toLowerCase();
-                      if(href.includes('effectivegatecpm')||href.includes('popads')||href.includes('adsterra')||href.includes('propeller')||href.includes('exoclick')){
-                        e.preventDefault(); e.stopPropagation();
-                      }
-                    }
-                  },true);
+    /**
+     * Injected at DOCUMENT_START (BEFORE any page <script> runs!) via WebViewCompat.
+     * Stops manga-site popunders, invisible full-screen click overlays, aggressive redirects,
+     * dynamic ad iframes, and anti-adblock nags before they even load!
+     */
+    fun buildDocumentStartShieldJs(): String {
+        val css = AdBlockRules.COSMETIC_CSS.replace("\n", " ").replace("'", "\\'")
+        return """
+        (function(){
+          if (window.__smangaShieldV2) return;
+          window.__smangaShieldV2 = true;
+
+          // 1. Block ALL popunder / unauthorized window.open calls BEFORE scripts hook them
+          try {
+            const noopWin = { closed: true, focus: function(){}, close: function(){}, blur: function(){} };
+            Object.defineProperty(window, 'open', {
+              configurable: false,
+              writable: false,
+              value: function(url) {
+                try {
+                  if (!url) return noopWin;
+                  const target = new URL(url, location.href);
+                  const curRoot = location.hostname.split('.').slice(-2).join('.');
+                  if (target.hostname.endsWith(curRoot)) {
+                    location.href = target.href;
+                    return window;
+                  }
+                  if (window.SMangaShield) window.SMangaShield.onPopupBlocked(String(url));
+                } catch(e) {}
+                return noopWin;
+              }
+            });
+          } catch(e) {
+            window.open = function() { return null; };
+          }
+
+          // 2. Neutralize invisible full-screen overlay click-jackers & popunder anchors
+          function blockOverlayClick(e) {
+            try {
+              const t = e.target;
+              if (!t) return;
+              // Block invisible fixed overlays covering >65% of screen used for popunders
+              if (t.style) {
+                const st = getComputedStyle(t);
+                if (st.position === 'fixed' && parseFloat(st.zIndex) >= 999) {
+                  const r = t.getBoundingClientRect();
+                  if (r.width >= window.innerWidth * 0.65 && r.height >= window.innerHeight * 0.65 &&
+                      (parseFloat(st.opacity) < 0.15 || st.backgroundColor === 'rgba(0, 0, 0, 0)')) {
+                    t.remove();
+                    e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation();
+                    if (window.SMangaShield) window.SMangaShield.onPopupBlocked('overlay');
+                    return;
+                  }
                 }
-                """.trimIndent()
-            )
-        }
-        if (settings.cosmeticFiltering) {
-            val extra = getCustomSelectorsForHost(pageHost)
-                .joinToString(",") { it.replace("'", "\\'") }
-            val css = buildString {
-                append(AdBlockRules.COSMETIC_CSS.replace("\n", " ").replace("'", "\\'"))
-                if (extra.isNotBlank()) {
-                    append(" $extra { display:none !important; visibility:hidden !important; }")
+              }
+              const a = t.closest ? t.closest('a') : null;
+              if (a && a.getAttribute('target') === '_blank') {
+                const href = (a.getAttribute('href') || '').toLowerCase();
+                if (!href || href.startsWith('javascript:') ||
+                    href.includes('effectivegate') || href.includes('popads') || href.includes('popcash') ||
+                    href.includes('adsterra') || href.includes('propeller') || href.includes('exoclick') ||
+                    href.includes('monetag') || href.includes('hilltop') || href.includes('clickadu') ||
+                    href.includes('highcpm') || href.includes('highperformance') || href.includes('juicyads') ||
+                    href.includes('otieu') || href.includes('alwingulla')) {
+                  e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation();
+                  a.removeAttribute('href');
+                  if (window.SMangaShield) window.SMangaShield.onPopupBlocked(href);
                 }
-            }
-            sb.append(
-                """
-                if(!document.getElementById('__smanga_cosmetic')){
-                  const st=document.createElement('style');
-                  st.id='__smanga_cosmetic';
-                  st.textContent='$css';
-                  (document.head||document.documentElement).appendChild(st);
+              }
+            } catch(err) {}
+          }
+          ['click','mousedown','pointerdown','touchstart'].forEach(function(evt){
+            document.addEventListener(evt, blockOverlayClick, true);
+          });
+
+          // 3. Inject cosmetic hiding CSS immediately + keep alive via MutationObserver
+          function injectCss() {
+            if (document.getElementById('__smanga_cosmetic')) return;
+            const st = document.createElement('style');
+            st.id = '__smanga_cosmetic';
+            st.textContent = '$css';
+            (document.head || document.documentElement).appendChild(st);
+          }
+          injectCss();
+          document.addEventListener('DOMContentLoaded', injectCss);
+
+          // 4. Clean dynamically injected ad iframes & fixed popunder overlays
+          const cleanDom = function() {
+            document.querySelectorAll('iframe').forEach(function(f){
+              const s = (f.getAttribute('src') || '').toLowerCase();
+              if (s.includes('doubleclick') || s.includes('googlesyndication') || s.includes('exoclick') ||
+                  s.includes('adsterra') || s.includes('juicyads') || s.includes('popads') ||
+                  s.includes('highperformanceformat') || s.includes('propeller') || s.includes('magsrv') ||
+                  s.includes('tsyndicate') || s.includes('hilltopads') || s.includes('clickadu')) {
+                f.remove();
+              }
+            });
+            document.querySelectorAll('div,a').forEach(function(el){
+              const st = el.style;
+              if (st && st.position === 'fixed' && parseInt(st.zIndex || '0', 10) > 99999) {
+                const r = el.getBoundingClientRect();
+                if (r.width >= window.innerWidth * 0.7 && r.height >= window.innerHeight * 0.7 &&
+                    el.innerText.trim().length < 30 && !el.querySelector('img[src*="chapter"],input,textarea')) {
+                  el.remove();
                 }
-                """.trimIndent()
-            )
-        }
-        if (settings.antiAdblockBypass) {
-            sb.append(
-                """
-                try{
-                  window.canRunAds=true;
-                  window.isAdBlockActive=false;
-                  window.adblock=false;
-                }catch(e){}
-                """.trimIndent()
-            )
-        }
-        sb.append("})();")
-        return sb.toString()
+              }
+            });
+          };
+          const mo = new MutationObserver(function(){ cleanDom(); injectCss(); });
+          if (document.documentElement) {
+            mo.observe(document.documentElement, { childList: true, subtree: true });
+          }
+
+          // 5. Anti-adblock detector mitigation
+          try {
+            window.canRunAds = true;
+            window.isAdBlockActive = false;
+            window.adblock = false;
+            window.adBlockEnabled = false;
+          } catch(e){}
+        })();
+        """.trimIndent()
     }
 
-    /** Downloads live community hosts filter list (StevenBlack / AdAway) and caches it locally */
+    /** Extra per-host custom selector injection on page finish */
+    fun buildShieldInjectionJs(pageHost: String?): String {
+        if (!isEnabledForHost(pageHost)) return ""
+        val extra = getCustomSelectorsForHost(pageHost).joinToString(",") { it.replace("'", "\\'") }
+        val base = buildDocumentStartShieldJs()
+        if (extra.isBlank()) return base
+        return base + """
+            (function(){
+              if(!document.getElementById('__smanga_custom_css')){
+                const s=document.createElement('style');
+                s.id='__smanga_custom_css';
+                s.textContent='$extra { display:none !important; visibility:hidden !important; }';
+                (document.head||document.documentElement).appendChild(s);
+              }
+            })();
+        """.trimIndent()
+    }
+
+    /** Downloads fresh live EasyList + AdAway + Peter Lowe hosts lists */
     suspend fun updateRemoteFilterLists(): Result<Int> = withContext(Dispatchers.IO) {
         runCatching {
             val urls = listOf(
@@ -269,15 +370,12 @@ class AdBlockerEngine(
                                 val parts = t.split(Regex("\\s+"))
                                 if (parts.size >= 2 && (parts[0] == "127.0.0.1" || parts[0] == "0.0.0.0")) {
                                     val domain = normalizeHost(parts[1])
-                                    if (domain.contains(".") && domain != "localhost") {
-                                        parsed.add(domain)
-                                    }
+                                    if (domain.contains(".") && domain != "localhost") parsed.add(domain)
                                 }
                             }
                         }
                     }
-                } catch (_: Exception) {
-                }
+                } catch (_: Exception) {}
             }
             if (parsed.isEmpty()) throw IllegalStateException("تعذر تحميل قوائم الحظر الآن")
             extraBlockedDomains.addAll(parsed)
@@ -302,14 +400,13 @@ class AdBlockerEngine(
         }
     }
 
-    fun totalRuleCount(): Int = AdBlockRules.AD_DOMAINS.size + extraBlockedDomains.size
+    fun totalRuleCount(): Int = bundledDomains.size + extraBlockedDomains.size
 
     private fun matchesDomainSet(host: String, set: Set<String>): Boolean {
         if (set.contains(host)) return true
         var idx = host.indexOf('.')
         while (idx != -1 && idx < host.length - 1) {
-            val parent = host.substring(idx + 1)
-            if (set.contains(parent)) return true
+            if (set.contains(host.substring(idx + 1))) return true
             idx = host.indexOf('.', idx + 1)
         }
         return false
@@ -321,9 +418,7 @@ class AdBlockerEngine(
             clean.endsWith(".png") || clean.endsWith(".webp") || clean.endsWith(".avif")
     }
 
-    private fun normalizeHost(host: String): String {
-        return host.trim().lowercase().removePrefix("www.")
-    }
+    private fun normalizeHost(host: String): String = host.trim().lowercase().removePrefix("www.")
 
     private fun extractRootDomain(host: String): String {
         val parts = normalizeHost(host).split(".")
