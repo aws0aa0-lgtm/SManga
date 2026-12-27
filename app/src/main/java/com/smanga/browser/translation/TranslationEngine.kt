@@ -87,7 +87,7 @@ class TranslationEngine {
     ): List<String> = withContext(Dispatchers.IO) {
         val sl = if (sourceLang.isBlank()) "auto" else sourceLang
         val tl = if (targetLang.isBlank()) "ar" else targetLang
-        val normalized = texts.map { normalizeComicCase(it) }
+        val normalized = texts.map { normalizeComicCase(repairOcrSlips(it)) }
 
         if (normalized.size == 1) {
             return@withContext listOf(
@@ -116,9 +116,32 @@ class TranslationEngine {
         }
     }
 
+    private fun repairOcrSlips(input: String): String {
+        var s = input.trim()
+            .replace('’', '\'')
+            .replace('‘', '\'')
+            .replace('“', '"')
+            .replace('”', '"')
+            .replace(Regex("\\s+"), " ")
+        // Common ML Kit comic font slips inside English words
+        s = s.replace(Regex("\\bs0\\b", RegexOption.IGNORE_CASE), "so")
+        s = s.replace(Regex("\\bt0\\b", RegexOption.IGNORE_CASE), "to")
+        s = s.replace(Regex("\\bd0\\b", RegexOption.IGNORE_CASE), "do")
+        s = s.replace(Regex("\\bn0\\b", RegexOption.IGNORE_CASE), "no")
+        s = s.replace(Regex("\\b0f\\b", RegexOption.IGNORE_CASE), "of")
+        s = s.replace(Regex("\\b([A-Za-z]+)0([A-Za-z]+)\\b"), "$1o$2")
+        s = s.replace(Regex("\\b([A-Za-z]+)1([A-Za-z]+)\\b"), "$1i$2")
+        s = s.replace(Regex("\\bcoulp\\b", RegexOption.IGNORE_CASE), "could")
+        s = s.replace(Regex("\\bive\\b", RegexOption.IGNORE_CASE), "live")
+        s = s.replace(Regex("\\bforeve\\b", RegexOption.IGNORE_CASE), "forever")
+        s = s.replace("|", "I")
+        return s
+    }
+
     /**
      * Converts ALL-CAPS comic English ("STOP RESISTING. IT'S POINTLESS.") into natural sentence case
-     * so Google Translate stops dropping words like "NEVER" or turning words into acronyms like "IRS"!
+     * so Google Translate stops dropping words like "NEVER" or turning words into acronyms like "IRS".
+     * Does NOT capitalize after ellipsis ("...") so phrases like "I couldn't... kill it." translate accurately!
      */
     private fun normalizeComicCase(input: String): String {
         val t = input.trim()
@@ -138,9 +161,13 @@ class TranslationEngine {
             } else {
                 sb.append(ch)
             }
-            if (ch == '.' || ch == '!' || ch == '?' || ch == '\n') capNext = true
+            if (ch == '!' || ch == '?' || ch == '\n') {
+                capNext = true
+            } else if (ch == '.') {
+                val isEllipsis = (i > 0 && lower[i - 1] == '.') || (i + 1 < lower.length && lower[i + 1] == '.')
+                if (!isEllipsis) capNext = true
+            }
         }
-        // Keep standalone English pronoun "I" / "I'm" / "I'll" / "I've" / "I'd" capitalized
         return sb.toString().replace(Regex("\\bi(?=\\s|'|\\.|,|!|\\?|$)"), "I")
     }
 

@@ -324,6 +324,7 @@ object BottomSheets {
         refreshModeSegment()
         b.switchTranslateImages.isChecked = settings.translateImages
         b.switchRealInpaint.isChecked = settings.useRealInpaintingForGradients
+        b.switchMatchGradient.isChecked = settings.matchTextGradient
         b.sliderOcrQuality.value = settings.ocrQualityLevel.toFloat().coerceIn(0f, 2f)
         refreshQualityLabel()
         b.tvFontValue.text = settings.font.labelAr
@@ -402,6 +403,10 @@ object BottomSheets {
         }
         b.switchRealInpaint.setOnCheckedChangeListener { _, v ->
             settings.useRealInpaintingForGradients = v
+            prefs.saveTranslationSettings(settings)
+        }
+        b.switchMatchGradient.setOnCheckedChangeListener { _, v ->
+            settings.matchTextGradient = v
             prefs.saveTranslationSettings(settings)
         }
         b.sliderOcrQuality.addOnChangeListener { _, value, _ ->

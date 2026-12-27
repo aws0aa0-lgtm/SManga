@@ -119,7 +119,8 @@ class WebPageTranslatorBridge(
                             )
                         }
                         val info = if (stats.bubblesFound >= 0) {
-                            "تمت ترجمة $done/$total • (${stats.bubblesFound} فقاعة، ترميم فعلي: ${stats.inpaintedGradientCount})"
+                            val gradPart = if (stats.gradientTextCount > 0) "، نص متدرج: ${stats.gradientTextCount}" else ""
+                            "تمت ترجمة $done/$total • (${stats.bubblesFound} فقاعة، ترميم فعلي: ${stats.inpaintedGradientCount}$gradPart)"
                         } else {
                             "تمت ترجمة $done/$total (من الذاكرة)"
                         }

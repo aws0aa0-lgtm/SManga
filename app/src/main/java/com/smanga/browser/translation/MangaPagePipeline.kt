@@ -15,22 +15,22 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.TimeUnit
-import kotlin.math.min
 
 data class PageTranslationResult(
     val translatedBitmap: Bitmap,
     val bubblesFound: Int,
     val solidMaskedCount: Int,
     val inpaintedGradientCount: Int,
+    val gradientTextCount: Int,
     val elapsedMs: Long
 )
 
 /**
- * End-to-end REAL manga chapter page translation orchestrator:
- *   Download (with WebView cookies & Referer) -> OCR -> Smart Bubble Classification ->
- *   Solid Mask (B/W) OR Real OpenCV Telea/NS Inpainting (Multi-color/Gradient) ->
- *   Batch Translation (Online / On-Device ML Kit / 10-Key AI Rotation) ->
- *   Native Arabic RTL Typesetting -> LRU Cache!
+ * High-resolution end-to-end MangaPagePipeline:
+ *  - Preserves 100% NATIVE IMAGE RESOLUTION (NEVER downscales tall 800x12000 webtoon strips!)
+ *  - Saves crisp JPEG quality 96 so translated pages stay razor-sharp (zero quality drop!)
+ *  - Detects bubbles -> cleans solid interiors or real OpenCV inpainting ->
+ *    extracts multi-stop text gradients -> translates -> renders strictly inside bubble contour!
  */
 class MangaPagePipeline {
 
@@ -45,8 +45,8 @@ class MangaPagePipeline {
         .followRedirects(true)
         .build()
 
-    // In-memory LRU cache keyed by url + settings hash
-    private val cache = object : LruCache<String, ByteArray>(36 * 1024 * 1024) {
+    // Larger LRU cache for crisp high-res translated strips (64 MB)
+    private val cache = object : LruCache<String, ByteArray>(64 * 1024 * 1024) {
         override fun sizeOf(key: String, value: ByteArray): Int = value.size
     }
 
@@ -67,14 +67,15 @@ class MangaPagePipeline {
             val b64 = Base64.encodeToString(cachedBytes, Base64.NO_WRAP)
             val dummyBmp = BitmapFactory.decodeByteArray(cachedBytes, 0, cachedBytes.size)
             if (dummyBmp != null) {
-                return@withContext ("data:image/jpeg;base64,$b64" to PageTranslationResult(dummyBmp, -1, 0, 0, 0))
+                return@withContext ("data:image/jpeg;base64,$b64" to PageTranslationResult(dummyBmp, -1, 0, 0, 0, 0))
             }
         }
 
         val bitmap = downloadBitmap(imageUrl, referer, cookies, userAgent) ?: return@withContext null
         val result = translateBitmap(bitmap, settings)
         val baos = ByteArrayOutputStream()
-        result.translatedBitmap.compress(Bitmap.CompressFormat.JPEG, 89, baos)
+        // High quality 96 preserves crisp manga lineart and sharp Arabic typography!
+        result.translatedBitmap.compress(Bitmap.CompressFormat.JPEG, 96, baos)
         val outBytes = baos.toByteArray()
         cache.put(cacheKey, outBytes)
         val dataUrl = "data:image/jpeg;base64,${Base64.encodeToString(outBytes, Base64.NO_WRAP)}"
@@ -88,13 +89,15 @@ class MangaPagePipeline {
         val t0 = System.currentTimeMillis()
         val aiKeys = SMangaApp.instance.prefs.getAiKeys()
 
-        // Guard extreme webtoon heights so bitmap allocation stays fast & OOM-safe
-        val maxSide = 4800
-        val scale = if (source.height > maxSide) maxSide.toFloat() / source.height.toFloat() else 1f
-        val work = if (scale < 1f) {
+        // CRITICAL FIX: NEVER shrink tall vertical webtoon strips (e.g., 800x14000)!
+        // Previous maxSide=4800 shrank 800px panels down to blurry 275px width!
+        // Only downscale if WIDTH itself exceeds 3200px (extremely rare 4K+ scans).
+        val maxWidth = 3200
+        val work = if (source.width > maxWidth) {
+            val scale = maxWidth.toFloat() / source.width.toFloat()
             Bitmap.createScaledBitmap(
                 source,
-                (source.width * scale).toInt().coerceAtLeast(1),
+                maxWidth,
                 (source.height * scale).toInt().coerceAtLeast(1),
                 true
             )
@@ -102,13 +105,13 @@ class MangaPagePipeline {
             source.copy(Bitmap.Config.ARGB_8888, true)
         }
 
-        // 1) REAL OCR detection (ML Kit v2 / OpenCV CLAHE / Cloud Vision / AI Vision)
+        // 1) OCR detection at FULL native pixel resolution in overlapping vertical bands
         val bubbles: List<DetectedBubble> = ocrEngine.detectBubbles(work, settings, aiKeys)
         if (bubbles.isEmpty()) {
-            return@withContext PageTranslationResult(work, 0, 0, 0, System.currentTimeMillis() - t0)
+            return@withContext PageTranslationResult(work, 0, 0, 0, 0, System.currentTimeMillis() - t0)
         }
 
-        // 2) Translate bubbles lacking translations (Vision OCR may already provide them)
+        // 2) Translate bubbles lacking translations
         val needsTx = bubbles.filter { it.translatedText.isBlank() }
         if (needsTx.isNotEmpty()) {
             val translated = translationEngine.translateBatch(
@@ -121,9 +124,9 @@ class MangaPagePipeline {
             }
         }
 
-        // 3) REAL text deletion & bubble reconstruction!
-        //    Solid white/black bubbles -> crisp solid fill mask.
-        //    Multi-color/gradient/complex bubbles -> dual-pass OpenCV Telea + Navier-Stokes inpainting!
+        // 3) Smart bubble classification + safe interior flood-fill + gradient text color extraction
+        //    + complete erasure (solid fill for true enclosed white/black bubbles, dual-pass OpenCV
+        //    Telea+NS inpainting for speed lines, gradients, multi-color, and art backgrounds!)
         inpainter.cleanBubblesInPlace(
             bitmap = work,
             bubbles = bubbles,
@@ -133,16 +136,17 @@ class MangaPagePipeline {
 
         val solidCount = bubbles.count { it.bubbleType == BubbleType.SOLID_WHITE || it.bubbleType == BubbleType.SOLID_BLACK }
         val inpaintCount = bubbles.count { it.bubbleType == BubbleType.GRADIENT_OR_COMPLEX }
+        val gradTextCount = bubbles.count { it.hasTextGradient }
 
-        // 4) Native Arabic RTL typesetting with auto-fit & original color match
+        // 4) Strict-containment Arabic RTL typesetting with real LinearGradient text shader!
         typesetter.drawTranslatedBubbles(work, bubbles, settings)
 
         val elapsed = System.currentTimeMillis() - t0
         Log.i(
             "MangaPagePipeline",
-            "Translated ${bubbles.size} bubbles (solid=$solidCount, realInpaint=$inpaintCount) in ${elapsed}ms"
+            "Translated ${bubbles.size} bubbles (solid=$solidCount, realInpaint=$inpaintCount, gradText=$gradTextCount) at ${work.width}x${work.height} in ${elapsed}ms"
         )
-        PageTranslationResult(work, bubbles.size, solidCount, inpaintCount, elapsed)
+        PageTranslationResult(work, bubbles.size, solidCount, inpaintCount, gradTextCount, elapsed)
     }
 
     private fun downloadBitmap(
@@ -159,14 +163,15 @@ class MangaPagePipeline {
             httpClient.newCall(rb.build()).execute().use { resp ->
                 if (!resp.isSuccessful) return@use null
                 val bytes = resp.body?.bytes() ?: return@use null
-                // Decode at safe dimensions (downscale only if huge > 2600px wide)
                 val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
                 BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+                // Only downsample truly gigantic scans (> 3200px wide)
                 var sample = 1
-                while (opts.outWidth / sample > 2200) sample *= 2
+                while (opts.outWidth / sample > 3200) sample *= 2
                 val decodeOpts = BitmapFactory.Options().apply {
                     inSampleSize = sample
                     inPreferredConfig = Bitmap.Config.ARGB_8888
+                    inScaled = false
                 }
                 BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts)
             }

@@ -115,17 +115,17 @@ class OcrEngine(private val translationEngine: TranslationEngine) {
 
         val tileHeight = when (settings.ocrQualityLevel) {
             0 -> 2600
-            1 -> 2000
-            else -> 1600
+            1 -> 2200
+            else -> 2000
         }
         val overlap = when (settings.ocrQualityLevel) {
-            0 -> 220
-            1 -> 320
-            else -> 380
+            0 -> 360
+            1 -> 460
+            else -> 520
         }
 
-        // Upscale factor improves ML Kit accuracy dramatically on small/italic comic fonts!
-        val upscale = if (bitmap.width < 1050 && settings.ocrQualityLevel >= 1) 1.5f else 1.0f
+        // Upscale narrow panels (700-1080px) so ML Kit reads italic & small comic fonts crisply!
+        val upscale = if (bitmap.width < 1100) 1.5f else 1.0f
 
         val pass1Lines = mutableListOf<LineBox>()
         val extraLines = mutableListOf<LineBox>()

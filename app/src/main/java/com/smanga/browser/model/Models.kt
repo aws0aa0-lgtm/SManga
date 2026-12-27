@@ -150,6 +150,7 @@ data class TranslationSettings(
     var casingMode: TextCasingMode = TextCasingMode.ORIGINAL,
     var blurBeforeTranslate: Boolean = false,
     var useRealInpaintingForGradients: Boolean = true,
+    var matchTextGradient: Boolean = true,
     var inpaintRadius: Int = 5
 )
 
@@ -190,7 +191,14 @@ data class DetectedBubble(
     val confidence: Float = 1f,
     var bubbleType: BubbleType = BubbleType.SOLID_WHITE,
     var backgroundColor: Int = 0xFFFFFFFF.toInt(),
-    var textColor: Int = 0xFF111111.toInt()
+    var textColor: Int = 0xFF111111.toInt(),
+    var hasTextGradient: Boolean = false,
+    var textGradientStart: Int = 0xFF111111.toInt(),
+    var textGradientMid: Int = 0xFF111111.toInt(),
+    var textGradientEnd: Int = 0xFF111111.toInt(),
+    var textGradientVertical: Boolean = true,
+    /** Safe interior bounding box strictly inside detected speech bubble border: [left, top, right, bottom] */
+    var safeInnerRect: IntArray? = null
 ) {
     val width: Int get() = (right - left).coerceAtLeast(1)
     val height: Int get() = (bottom - top).coerceAtLeast(1)
