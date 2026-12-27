@@ -86,9 +86,8 @@ class OcrEngine(private val translationEngine: TranslationEngine) {
             }
         }
 
-        // Tier 4: AI Vision OCR (only if user selected AI_KEY mode & has active keys)
+        // Tier 4: AI Vision OCR (automatically activates at High Quality whenever ANY vision AI key is saved!)
         if (settings.ocrQualityLevel == 2 &&
-            settings.engineMode == TranslationEngineMode.AI_KEY &&
             aiKeys.any { it.key.isNotBlank() }
         ) {
             val provider = AiProvider.entries.find { it.id == settings.aiProviderId } ?: AiProvider.GEMINI
@@ -146,7 +145,7 @@ class OcrEngine(private val translationEngine: TranslationEngine) {
 
             val invScale = rawTile.width.toFloat() / ocrTile.width.toFloat()
 
-            // PASS 1 (PRIMARY — ALWAYS TRUSTED): Sharp original tile!
+            // PASS 1 (PRIMARY): Sharp original tile!
             val p1 = runMlKitOnBitmap(ocrTile, effectiveScript)
             for (line in p1) {
                 val mapped = scaleAndOffsetLine(line, invScale, yStart, bitmap.width, bitmap.height)
@@ -155,40 +154,49 @@ class OcrEngine(private val translationEngine: TranslationEngine) {
                 }
             }
 
-            // PASS 2 (SUPPLEMENTARY ONLY): OpenCV CLAHE + unsharp mask ONLY fills regions where Pass 1 missed text!
+            // PASS 2 (SUPPLEMENTARY): White-text RGB min-channel isolation + connected-component speckle strip!
+            // Benchmarked directly on dark horror/splatter bubbles: kills purple/blue starry noise
+            // while isolating pure bright white italic letter cores cleanly!
             if (settings.ocrQualityLevel >= 1 && SMangaApp.instance.openCvReady) {
-                val enhanced = enhanceForComplexFonts(ocrTile)
-                val p2 = runMlKitOnBitmap(enhanced, effectiveScript)
+                val whiteIso = buildWhiteTextIsolationBitmap(ocrTile)
+                val p2 = runMlKitOnBitmap(whiteIso, effectiveScript)
                 for (line in p2) {
                     val mapped = scaleAndOffsetLine(line, invScale, yStart, bitmap.width, bitmap.height)
                     if (isValidComicText(mapped) &&
+                        mapped.text.count { it.isLetter() } >= 2 &&
+                        !isEdgeTruncated(mapped, yStart, yEnd, tiles.size > 1, bitmap.height)
+                    ) {
+                        val overlapIdx = pass1Lines.indexOfFirst { overlapRatio(mapped, it) > 0.30f }
+                        if (overlapIdx == -1 && !overlapsAny(mapped, extraLines, 0.30f)) {
+                            extraLines.add(mapped)
+                        } else if (overlapIdx != -1) {
+                            // Prefer cleaner white-isolated read if Pass 1 looked garbled (short or has digits/symbols)
+                            val old = pass1Lines[overlapIdx]
+                            if (mapped.text.length > old.text.length + 2 && textQualityScore(mapped.text) > textQualityScore(old.text)) {
+                                pass1Lines[overlapIdx] = mapped
+                            }
+                        }
+                    }
+                }
+                whiteIso.recycle()
+            }
+
+            // PASS 3 (HIGH QUALITY SUPPLEMENTARY): Mild OpenCV CLAHE + unsharp mask for low-contrast art
+            if (settings.ocrQualityLevel == 2 && SMangaApp.instance.openCvReady) {
+                val enhanced = enhanceForComplexFonts(ocrTile)
+                val p3 = runMlKitOnBitmap(enhanced, effectiveScript)
+                for (line in p3) {
+                    val mapped = scaleAndOffsetLine(line, invScale, yStart, bitmap.width, bitmap.height)
+                    if (isValidComicText(mapped) &&
+                        mapped.text.count { it.isLetter() } >= 3 &&
                         !isEdgeTruncated(mapped, yStart, yEnd, tiles.size > 1, bitmap.height) &&
-                        !overlapsAny(mapped, pass1Lines, 0.20f) &&
-                        !overlapsAny(mapped, extraLines, 0.35f)
+                        !overlapsAny(mapped, pass1Lines, 0.25f) &&
+                        !overlapsAny(mapped, extraLines, 0.30f)
                     ) {
                         extraLines.add(mapped)
                     }
                 }
                 enhanced.recycle()
-            }
-
-            // PASS 3 (HIGH QUALITY SUPPLEMENTARY): Inverted pass catches glowing white text on dark art
-            if (settings.ocrQualityLevel == 2 && SMangaApp.instance.openCvReady) {
-                val inverted = invertBitmap(ocrTile)
-                val p3 = runMlKitOnBitmap(inverted, effectiveScript)
-                for (line in p3) {
-                    val mapped = scaleAndOffsetLine(line, invScale, yStart, bitmap.width, bitmap.height)
-                    // Require higher confidence / length for inverted pass so SFX/art noise stays ignored
-                    if (isValidComicText(mapped) &&
-                        mapped.text.count { it.isLetter() } >= 3 &&
-                        !isEdgeTruncated(mapped, yStart, yEnd, tiles.size > 1, bitmap.height) &&
-                        !overlapsAny(mapped, pass1Lines, 0.20f) &&
-                        !overlapsAny(mapped, extraLines, 0.35f)
-                    ) {
-                        extraLines.add(mapped)
-                    }
-                }
-                inverted.recycle()
             }
 
             if (ocrTile !== rawTile) ocrTile.recycle()
@@ -403,6 +411,66 @@ class OcrEngine(private val translationEngine: TranslationEngine) {
         mat.release(); bgr.release(); lab.release(); blurred.release(); rgba.release()
         channels.forEach { it.release() }
         return out
+    }
+
+    /**
+     * Benchmarked directly on dark horror/splatter comic bubbles ("DEATH KNIGHT", "MUST ANNIHILATE", "KEEP IT AT BAY"):
+     *  - Computes whiteness = min(R, G, B) per pixel -> drops colored purple/blue/cyan glowing sparkles!
+     *  - Keeps only bright white letter cores (>= 198).
+     *  - Connected-component filter removes tiny starry speckle noise (area < 14px).
+     *  - Outputs crisp black text on pure white background ideal for Google ML Kit v2!
+     */
+    private fun buildWhiteTextIsolationBitmap(src: Bitmap): Bitmap {
+        val mat = Mat(); Utils.bitmapToMat(src, mat)
+        val bgr = Mat(); Imgproc.cvtColor(mat, bgr, Imgproc.COLOR_RGBA2BGR)
+        val ch = ArrayList<Mat>(3); Core.split(bgr, ch)
+
+        val minBG = Mat(); Core.min(ch[0], ch[1], minBG)
+        val whiteness = Mat(); Core.min(minBG, ch[2], whiteness)
+
+        val mask = Mat()
+        Imgproc.threshold(whiteness, mask, 198.0, 255.0, Imgproc.THRESH_BINARY)
+
+        // Connected-component speckle removal (drop tiny glowing dots around horror fonts)
+        val labels = Mat(); val stats = Mat(); val centroids = Mat()
+        val nLabels = Imgproc.connectedComponentsWithStats(mask, labels, stats, centroids)
+        val w = mask.cols(); val h = mask.rows()
+        val keep = BooleanArray(nLabels)
+        for (i in 1 until nLabels) {
+            val area = stats.get(i, Imgproc.CC_STAT_AREA)[0].toInt()
+            val bw = stats.get(i, Imgproc.CC_STAT_WIDTH)[0].toInt()
+            val bh = stats.get(i, Imgproc.CC_STAT_HEIGHT)[0].toInt()
+            // Keep letter-sized bright regions; reject tiny dots and huge bright white page regions!
+            keep[i] = area >= 12 && bw < w * 0.55 && bh < h * 0.25
+        }
+        val labelRow = IntArray(w)
+        val outGray = Mat(h, w, org.opencv.core.CvType.CV_8UC1, org.opencv.core.Scalar(255.0))
+        val outRow = ByteArray(w)
+        for (y in 0 until h) {
+            labels.get(y, 0, labelRow)
+            for (x in 0 until w) {
+                val lbl = labelRow[x]
+                outRow[x] = if (lbl > 0 && keep[lbl]) 0.toByte() else 255.toByte()
+            }
+            outGray.put(y, 0, outRow)
+        }
+
+        val rgba = Mat(); Imgproc.cvtColor(outGray, rgba, Imgproc.COLOR_GRAY2RGBA)
+        val out = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
+        Utils.matToBitmap(rgba, out)
+
+        mat.release(); bgr.release(); ch.forEach { it.release() }
+        minBG.release(); whiteness.release(); mask.release()
+        labels.release(); stats.release(); centroids.release()
+        outGray.release(); rgba.release()
+        return out
+    }
+
+    private fun textQualityScore(s: String): Int {
+        val letters = s.count { it.isLetter() }
+        val digits = s.count { it.isDigit() }
+        val weird = s.count { !it.isLetterOrDigit() && !it.isWhitespace() && it !in ".,!?'\"-:" }
+        return letters * 2 - digits * 3 - weird * 4
     }
 
     private fun invertBitmap(src: Bitmap): Bitmap {

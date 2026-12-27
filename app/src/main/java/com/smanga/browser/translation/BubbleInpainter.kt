@@ -284,8 +284,9 @@ class BubbleInpainter {
 
     /**
      * Checks horizontal edge transitions right above and below the text box.
-     * Solid white/black bubbles have ~0-2 transitions (the left/right borders).
-     * Speed-line action panels have MANY repeating sharp black/white transitions (> 6)!
+     * ONLY triggers on predominantly BRIGHT/WHITE speed-line panels (meanGray > 195)
+     * whose vertical edges correlate straight down between two spaced rows!
+     * Fixes false vertical white stripes on dark speckled splatter bubbles!
      */
     private fun detectBorderSpeedLines(roiBgr: Mat, bx1: Int, by1: Int, bx2: Int, by2: Int): Boolean {
         val h = roiBgr.rows()
@@ -293,32 +294,50 @@ class BubbleInpainter {
         val gray = Mat()
         Imgproc.cvtColor(roiBgr, gray, Imgproc.COLOR_BGR2GRAY)
 
-        val checkRows = listOf(
-            max(1, by1 - 6),
-            max(1, by1 - 12),
-            min(h - 2, by2 + 6),
-            min(h - 2, by2 + 12)
-        )
-        var noisyRows = 0
         val startX = max(1, bx1)
         val endX = min(w - 2, bx2)
-        if (endX - startX < 30) {
+        if (endX - startX < 40) {
             gray.release()
             return false
         }
-        val rowData = ByteArray(w)
-        for (ry in checkRows) {
-            gray.get(ry, 0, rowData)
-            var transitions = 0
+
+        // Check BOTH top pair and bottom pair for bright white background + repeating vertical stripes
+        val pairs = listOf(
+            max(1, by1 - 6) to max(1, by1 - 14),
+            min(h - 2, by2 + 6) to min(h - 2, by2 + 14)
+        )
+        var verifiedPairs = 0
+        val rowA = ByteArray(w)
+        val rowB = ByteArray(w)
+        for ((ry1, ry2) in pairs) {
+            if (ry1 == ry2) continue
+            gray.get(ry1, 0, rowA)
+            gray.get(ry2, 0, rowB)
+            var sumGray = 0L
+            var transA = 0
+            var matchedEdges = 0
             for (x in startX until endX) {
-                val p0 = rowData[x].toInt() and 0xFF
-                val p1 = rowData[x + 1].toInt() and 0xFF
-                if (abs(p1 - p0) > 35) transitions++
+                val a0 = rowA[x].toInt() and 0xFF
+                val a1 = rowA[x + 1].toInt() and 0xFF
+                val b0 = rowB[x].toInt() and 0xFF
+                val b1 = rowB[x + 1].toInt() and 0xFF
+                sumGray += a0
+                val isEdgeA = abs(a1 - a0) > 30
+                val isEdgeB = abs(b1 - b0) > 30
+                if (isEdgeA) {
+                    transA++
+                    if (isEdgeB) matchedEdges++
+                }
             }
-            if (transitions >= 8) noisyRows++
+            val meanGray = sumGray.toDouble() / (endX - startX)
+            val verticalPersistence = if (transA > 0) matchedEdges.toDouble() / transA else 0.0
+            // True vertical speed lines are on bright panels AND stay aligned vertically!
+            if (meanGray > 195.0 && transA >= 10 && verticalPersistence >= 0.45) {
+                verifiedPairs++
+            }
         }
         gray.release()
-        return noisyRows >= 2
+        return verifiedPairs >= 1
     }
 
     /**
@@ -605,6 +624,20 @@ class BubbleInpainter {
             Imgproc.threshold(gray, rawMask, 224.0, 255.0, Imgproc.THRESH_BINARY_INV)
         } else if (analysis.type == BubbleType.SOLID_BLACK) {
             Imgproc.threshold(gray, rawMask, 46.0, 255.0, Imgproc.THRESH_BINARY)
+        } else if (analysis.bgLab[0] < 78.0) {
+            // Dark splatter / horror thought bubble (white text on dark blue/black speckle):
+            // Mask all bright white/cyan letter strokes AND their soft glow halos cleanly!
+            val chBgr = ArrayList<Mat>(3)
+            Core.split(roiBgr, chBgr)
+            val minBG = Mat(); Core.min(chBgr[0], chBgr[1], minBG)
+            val whiteness = Mat(); Core.min(minBG, chBgr[2], whiteness)
+            val whiteTextMask = Mat()
+            Imgproc.threshold(whiteness, whiteTextMask, 145.0, 255.0, Imgproc.THRESH_BINARY)
+            val brightGrayMask = Mat()
+            Imgproc.threshold(gray, brightGrayMask, 155.0, 255.0, Imgproc.THRESH_BINARY)
+            Core.bitwise_or(whiteTextMask, brightGrayMask, rawMask)
+            chBgr.forEach { it.release() }
+            minBG.release(); whiteness.release(); whiteTextMask.release(); brightGrayMask.release()
         } else {
             val kSize = (min(w, h) / 4).coerceIn(15, 35)
             val oddK = if (kSize % 2 == 0) kSize + 1 else kSize

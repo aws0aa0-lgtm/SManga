@@ -267,9 +267,18 @@ object BottomSheets {
 
             when (m) {
                 TranslationEngineMode.ONLINE -> {
-                    b.tvProviderName.text = "Google Translate"
-                    b.tvProviderSub.text = "ترجمة سريعة عبر الإنترنت مع دعم الدمج السياقي للفقاعات."
-                    b.btnChangeProvider.text = "Cloud Vision"
+                    val hasAiKey = prefs.getAiKeys().any { it.key.isNotBlank() }
+                    val hasVision = settings.cloudVisionApiKey.isNotBlank()
+                    b.tvProviderName.text = when {
+                        hasVision -> "Google Translate + Cloud Vision"
+                        hasAiKey -> "Google Translate + AI Vision"
+                        else -> "Google Translate (مجاني)"
+                    }
+                    b.tvProviderSub.text = when {
+                        hasVision || hasAiKey -> "محرك قراءة فائق مفعّل للخطوط المائلة والمتكسرة!"
+                        else -> "لأقوى قراءة للخطوط المعقدة والمائلة: أضف مفتاح Gemini مجاني أو Cloud Vision."
+                    }
+                    b.btnChangeProvider.text = if (hasVision || hasAiKey) "إدارة" else "إضافة مفتاح"
                 }
                 TranslationEngineMode.ON_DEVICE -> {
                     b.tvProviderName.text = "Google ML Kit (محلي)"
